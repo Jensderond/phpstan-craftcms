@@ -38,7 +38,17 @@ final class TwigNullCoalesceQueryRule implements Rule
         'column', 'scalar', 'sum', 'average', 'min', 'max',
     ];
 
+    /**
+     * The rule's documentation, with instructions for coding agents.
+     */
+    private const DOCS_URL = 'https://github.com/jensderond/phpstan-craftcms/blob/master/docs/rules/twig-null-coalesce-query.md';
+
     private ?Lexer $lexer = null;
+
+    /**
+     * Source of the template being scanned, to quote code exactly as it is written.
+     */
+    private string $contents = '';
 
     /**
      * @param  list<string>  $templatePaths
@@ -84,6 +94,7 @@ final class TwigNullCoalesceQueryRule implements Rule
             return [];
         }
 
+        $this->contents = $contents;
         $tokens = $this->tokenize($contents, $filePath);
         $errors = [];
 
@@ -100,17 +111,19 @@ final class TwigNullCoalesceQueryRule implements Rule
             }
 
             $end = $this->findRightOperandEnd($tokens, $index + 1);
-            $left = $this->render(array_slice($tokens, $start, $index - $start));
-            $right = $this->render(array_slice($tokens, $index + 1, $end - $index - 1));
+            $left = $this->source(array_slice($tokens, $start, $index - $start));
+            $right = $this->source(array_slice($tokens, $index + 1, $end - $index - 1));
 
             $builder = RuleErrorBuilder::message(sprintf(
-                'Element query "%s" runs twice: Twig evaluates the left side of ?? once to compare it with null and again for its value.',
+                'Element query "%s" runs twice, because Twig evaluates the left side of ?? again for its value. Fix: %s Instructions: %s',
                 $left,
+                $this->suggestFix($tokens, $start, $index, $end, $method, $left, $right),
+                self::DOCS_URL,
             ))
                 ->file($filePath)
                 ->line($token->getLine())
                 ->identifier('craftcms.twigNullCoalesceQuery')
-                ->tip($this->suggestFix($tokens, $start, $index, $end, $method, $left, $right));
+                ->tip('Twig compiles "a ?? b" to "(a is defined and a is not null) ? a : b" unless a is a plain variable, so a query on the left runs once for the null check and once for the value. The fix in the message runs it once and keeps the output the same.');
 
             $errors[] = $builder->build();
         }
@@ -125,30 +138,77 @@ final class TwigNullCoalesceQueryRule implements Rule
      */
     private function suggestFix(array $tokens, int $start, int $operator, int $end, string $method, string $left, string $right): string
     {
-        $redundant = $this->isRedundantFallback($tokens, $operator + 1, $method);
-        $reason = $redundant
-            ? sprintf('%s() already returns %s, so "?? %s" adds nothing. ', $method, in_array($method, ['one', 'nth'], true) ? 'null when nothing matches' : 'an empty array', $right)
-            : '';
+        $setVariable = $this->setVariable($tokens, $start, $end);
+        $original = $setVariable !== null
+            ? $this->source(array_slice($tokens, $start - 4, $end - $start + 5))
+            : $this->source(array_slice($tokens, $start, $end - $start));
 
-        $variable = $this->setVariable($tokens, $start, $end);
+        // Keep whitespace control, such as `{%-` and `-%}`, in the rewritten tag.
+        $open = preg_match('/^\{%[-~]?/', $original, $m) === 1 ? $m[0] : '{%';
+        $close = preg_match('/[-~]?%\}$/', $original, $m) === 1 ? $m[0] : '%}';
 
-        if ($variable !== null) {
-            return $redundant
-                ? sprintf('%sUse: {%% set %s = %s %%}', $reason, $variable, $left)
-                : sprintf('Run the query once: {%% set %s = %s %%}{%% set %s = %s ?? %s %%}', $variable, $left, $variable, $variable, $right);
+        if ($this->isRedundantFallback($tokens, $operator + 1, $method)) {
+            $root = $tokens[$start]->test(Token::NAME_TYPE) ? (string) $tokens[$start]->getValue() : null;
+
+            return sprintf(
+                'replace "%s" with "%s"; %s() already returns %s.%s',
+                $original,
+                $setVariable !== null ? sprintf('%s set %s = %s %s', $open, $setVariable, $left, $close) : $left,
+                $method,
+                in_array($method, ['one', 'nth'], true) ? 'null when nothing matches' : 'an empty array',
+                $root !== null && $root !== 'craft' ? sprintf(' Only if "%s" can be undefined here, keep "?? %s" and set the query result to a variable first instead.', $root, $right) : '',
+            );
         }
 
-        if ($redundant) {
-            return sprintf('%sUse: %s', $reason, $left);
+        if ($setVariable !== null) {
+            return sprintf(
+                'replace "%2$s" with "%5$s set %1$s = %3$s %6$s%5$s set %1$s = %1$s ?? %4$s %6$s".',
+                $setVariable, $original, $left, $right, $open, $close,
+            );
         }
 
         // Split `entry.image.one().url` into the query and what follows it.
         $queryEnd = $this->findQueryEnd($tokens, $start, $operator);
-        $variable = $this->variableName($tokens, $start, $queryEnd);
-        $query = $this->render(array_slice($tokens, $start, $queryEnd - $start));
-        $rest = $this->render(array_slice($tokens, $queryEnd, $operator - $queryEnd));
+        $variable = $this->unusedVariableName($tokens, $this->variableName($tokens, $start, $queryEnd));
+        $query = $this->source(array_slice($tokens, $start, $queryEnd - $start));
+        $rest = $this->source(array_slice($tokens, $queryEnd, $operator - $queryEnd));
 
-        return sprintf('Run the query once: {%% set %s = %s %%} and use %s%s ?? %s', $variable, $query, $variable, $rest, $right);
+        return sprintf(
+            'add "{%% set %1$s = %2$s %%}" right before the tag that contains it, and replace "%3$s" with "%1$s%4$s ?? %5$s".',
+            $variable, $query, $original, $rest, $right,
+        );
+    }
+
+    /**
+     * The name, or the name with a number added, that no variable in the template uses yet.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function unusedVariableName(array $tokens, string $name): string
+    {
+        $used = [];
+
+        foreach ($tokens as $i => $token) {
+            if (
+                ! $token->test(Token::NAME_TYPE)
+                || ($i > 0 && $tokens[$i - 1]->test(Token::PUNCTUATION_TYPE, ['.', '|']))
+                // A hash key, such as `image` in `{ image: … }`
+                || ($i > 0 && $tokens[$i - 1]->test(Token::PUNCTUATION_TYPE, ['{', ',']) && isset($tokens[$i + 1]) && $tokens[$i + 1]->test(Token::PUNCTUATION_TYPE, ':'))
+            ) {
+                continue;
+            }
+
+            $used[(string) $token->getValue()] = true;
+
+        }
+
+        $candidate = $name;
+
+        for ($n = 2; isset($used[$candidate]); $n++) {
+            $candidate = $name.$n;
+        }
+
+        return $candidate;
     }
 
     /**
@@ -478,6 +538,57 @@ final class TwigNullCoalesceQueryRule implements Rule
         }
 
         return $fallback;
+    }
+
+    /**
+     * The tokens as they are written in the template, or rebuilt from the tokens
+     * when they cannot be found.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function source(array $tokens): string
+    {
+        if ($tokens === []) {
+            return '';
+        }
+
+        $parts = [];
+        $group = 0;
+
+        foreach ($tokens as $token) {
+            $value = preg_quote((string) $token->getValue(), '/');
+
+            $parts[] = match (true) {
+                $token->test(Token::BLOCK_START_TYPE) => '\{%[-~]?',
+                $token->test(Token::BLOCK_END_TYPE) => '[-~]?%\}',
+                $token->test(Token::VAR_START_TYPE) => '\{\{[-~]?',
+                $token->test(Token::VAR_END_TYPE) => '[-~]?\}\}',
+                // Either quote, the same one at both ends
+                $token->test(Token::STRING_TYPE) => sprintf('([\'"])%s\%d', $value, ++$group),
+                default => $value,
+            };
+        }
+
+        $pattern = implode('\s*', $parts);
+
+        // Search from the start of the line the first token is on.
+        $offset = 0;
+
+        for ($line = 1; $line < $tokens[0]->getLine(); $line++) {
+            $next = strpos($this->contents, "\n", $offset);
+
+            if ($next === false) {
+                break;
+            }
+
+            $offset = $next + 1;
+        }
+
+        if (preg_match('/'.$pattern.'/', $this->contents, $match, 0, $offset) === 1) {
+            return $match[0];
+        }
+
+        return $this->render($tokens);
     }
 
     /**
