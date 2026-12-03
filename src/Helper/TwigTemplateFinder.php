@@ -15,7 +15,8 @@ final class TwigTemplateFinder
 {
     /**
      * @param  list<string>  $directories
-     * @return list<string> Real paths of every `.twig` file, directories that do not exist skipped
+     * @return list<string> Real paths of every `.twig` file, directories that do not exist skipped,
+     *                      each file once also when directories overlap or are listed twice
      */
     public static function find(array $directories): array
     {
@@ -39,11 +40,11 @@ final class TwigTemplateFinder
                 $realPath = $file->getRealPath();
 
                 if ($realPath !== false) {
-                    $files[] = $realPath;
+                    $files[$realPath] = $realPath;
                 }
             }
         }
 
-        return $files;
+        return array_values($files);
     }
 }

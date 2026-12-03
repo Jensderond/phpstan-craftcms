@@ -45,6 +45,13 @@ final class TwigActionInputRule implements Rule
         /** @var array<string, list<array{string, list<string>}>> $collectedData */
         $collectedData = $node->get(ControllerActionCollector::class);
 
+        // Without the project's own controllers, as in a run on a few changed
+        // files, module routes would look invalid. AnalysedFileCollector makes
+        // this rule run on every analysis, so skip it then, as before.
+        if ($collectedData === []) {
+            return [];
+        }
+
         /** @var array<string, list<string>> $controllerActions */
         $controllerActions = [];
 
