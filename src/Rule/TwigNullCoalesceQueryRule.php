@@ -139,31 +139,64 @@ final class TwigNullCoalesceQueryRule implements Rule
     private function suggestFix(array $tokens, int $start, int $operator, int $end, string $method, string $left, string $right): string
     {
         $setVariable = $this->setVariable($tokens, $start, $end);
+        $expression = $this->source(array_slice($tokens, $start, $end - $start));
         $original = $setVariable !== null
             ? $this->source(array_slice($tokens, $start - 4, $end - $start + 5))
-            : $this->source(array_slice($tokens, $start, $end - $start));
+            : $expression;
+        $redundant = $this->isRedundantFallback($tokens, $operator + 1, $method);
+        $returns = in_array($method, ['one', 'nth'], true) ? 'null when nothing matches' : 'an empty array';
 
         // Keep whitespace control, such as `{%-` and `-%}`, in the rewritten tag.
         $open = preg_match('/^\{%[-~]?/', $original, $m) === 1 ? $m[0] : '{%';
         $close = preg_match('/[-~]?%\}$/', $original, $m) === 1 ? $m[0] : '%}';
 
-        if ($this->isRedundantFallback($tokens, $operator + 1, $method)) {
-            $root = $tokens[$start]->test(Token::NAME_TYPE) ? (string) $tokens[$start]->getValue() : null;
+        $before = $this->describeTagStart($tokens, $start);
+        $conditional = $this->isInCondition($tokens, $start)
+            ? ' It sits in a condition in that tag, so add the {% set %} only where that condition holds, for example by splitting the tag into {% if %} and {% else %}, so the query does not run when it did not before.'
+            : '';
+        $root = $this->rootVariable($tokens, $start);
 
+        // `item.partner.one().image.one() ?? null`: the ?? also guards against
+        // the first query finding nothing, so that check has to stay.
+        $firstEnd = $this->findNullableQueryEnd($tokens, $start, $operator);
+
+        if ($firstEnd !== null) {
+            $first = $this->unusedVariableName($tokens, $this->variableName($tokens, $start, $firstEnd));
+            $firstQuery = $this->source(array_slice($tokens, $start, $firstEnd - $start));
+            $rest = $this->source(array_slice($tokens, $firstEnd, $operator - $firstEnd));
+            $guarded = sprintf('%1$s ? %1$s%2$s : null', $first, $rest);
+
+            if ($redundant) {
+                return sprintf(
+                    'add "{%% set %s = %s %%}" %s, and replace "%s" with "%s". The ?? also covers %s returning null, so keep that check.%s',
+                    $first, $firstQuery, $before, $expression, $guarded, $firstQuery, $conditional,
+                );
+            }
+
+            $second = $this->unusedVariableName($tokens, $this->variableName($tokens, $start, $this->findQueryEnd($tokens, $start, $operator)), [$first]);
+
+            return sprintf(
+                'add "{%% set %s = %s %%}{%% set %s = %s %%}" %s, and replace "%s" with "%s ?? %s". The ?? also covers %s returning null, so keep that check.%s',
+                $first, $firstQuery, $second, $guarded, $before, $expression, $second, $right, $firstQuery, $conditional,
+            );
+        }
+
+        if ($redundant) {
             return sprintf(
                 'replace "%s" with "%s"; %s() already returns %s.%s',
                 $original,
                 $setVariable !== null ? sprintf('%s set %s = %s %s', $open, $setVariable, $left, $close) : $left,
                 $method,
-                in_array($method, ['one', 'nth'], true) ? 'null when nothing matches' : 'an empty array',
-                $root !== null && $root !== 'craft' ? sprintf(' Only if "%s" can be undefined here, keep "?? %s" and set the query result to a variable first instead.', $root, $right) : '',
+                $returns,
+                $root !== null ? sprintf(' If "%s" can be null or undefined here, the ?? also guards that: then use "%s ? %s : %s" instead.', $root, $root, $left, $right) : '',
             );
         }
 
         if ($setVariable !== null) {
             return sprintf(
-                'replace "%2$s" with "%5$s set %1$s = %3$s %6$s%5$s set %1$s = %1$s ?? %4$s %6$s".',
+                'replace "%2$s" with "%5$s set %1$s = %3$s %6$s%5$s set %1$s = %1$s ?? %4$s %6$s".%7$s',
                 $setVariable, $original, $left, $right, $open, $close,
+                $root !== null ? sprintf(' If "%s" can be null or undefined here, set "%s = %s ? %s : null" in the first tag instead.', $root, $setVariable, $root, $left) : '',
             );
         }
 
@@ -174,19 +207,138 @@ final class TwigNullCoalesceQueryRule implements Rule
         $rest = $this->source(array_slice($tokens, $queryEnd, $operator - $queryEnd));
 
         return sprintf(
-            'add "{%% set %1$s = %2$s %%}" right before the tag that contains it, and replace "%3$s" with "%1$s%4$s ?? %5$s".',
-            $variable, $query, $original, $rest, $right,
+            'add "{%% set %1$s = %2$s %%}" %6$s, and replace "%3$s" with "%1$s%4$s ?? %5$s".%7$s%8$s',
+            $variable, $query, $expression, $rest, $right, $before,
+            $root !== null ? sprintf(' If "%s" can be null or undefined there, set "%s = %s ? %s : null" instead.', $root, $variable, $root, $query) : '',
+            $conditional,
         );
+    }
+
+    /**
+     * Where to add a `{% set %}`: before the tag the expression is in.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function describeTagStart(array $tokens, int $start): string
+    {
+        for ($i = $start; $i >= 0; $i--) {
+            if ($tokens[$i]->test(Token::VAR_START_TYPE)) {
+                return sprintf('right before the "{{ … }}" that starts on line %d', $tokens[$i]->getLine());
+            }
+
+            if ($tokens[$i]->test(Token::BLOCK_START_TYPE)) {
+                $tag = isset($tokens[$i + 1]) ? (string) $tokens[$i + 1]->getValue() : '';
+
+                return in_array($tag, ['elseif', 'else'], true)
+                    ? sprintf('right before the "{%% if %%}" that the "{%% %s %%}" on line %d belongs to', $tag, $tokens[$i]->getLine())
+                    : sprintf('right before the "{%% %s %%}" tag that starts on line %d', $tag, $tokens[$i]->getLine());
+            }
+        }
+
+        return 'right before the tag that contains it';
+    }
+
+    /**
+     * Whether the expression is in a branch of `? :`, `and` or `or` in its tag,
+     * so it only runs some of the time.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function isInCondition(array $tokens, int $start): bool
+    {
+        for ($i = $start - 1; $i >= 0; $i--) {
+            if ($tokens[$i]->test(Token::VAR_START_TYPE) || $tokens[$i]->test(Token::BLOCK_START_TYPE)) {
+                return false;
+            }
+
+            if ($tokens[$i]->test(Token::PUNCTUATION_TYPE, '?') || $tokens[$i]->test(Token::OPERATOR_TYPE, ['and', 'or', '?:'])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The variable the expression starts from, such as `block` in
+     * `block.image.one()`, when it is one that can be null: not `craft`, and
+     * not a function call.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function rootVariable(array $tokens, int $start): ?string
+    {
+        if (! $tokens[$start]->test(Token::NAME_TYPE) || $tokens[$start]->test(Token::NAME_TYPE, ['craft', '_context'])) {
+            return null;
+        }
+
+        if (isset($tokens[$start + 1]) && $tokens[$start + 1]->test(Token::PUNCTUATION_TYPE, '(')) {
+            return null;
+        }
+
+        return (string) $tokens[$start]->getValue();
+    }
+
+    /**
+     * The index just after the first one()/nth() call when another query follows
+     * it on the left of `??`, as in `item.partner.one().image.one()`.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function findNullableQueryEnd(array $tokens, int $start, int $operator): ?int
+    {
+        $lastEnd = $this->findQueryEnd($tokens, $start, $operator);
+
+        if (! $tokens[$start]->test(Token::NAME_TYPE)) {
+            return null;
+        }
+
+        for ($i = $start; $i < $operator - 1; $i++) {
+            if (! $tokens[$i]->test(Token::PUNCTUATION_TYPE, '.') || ! $tokens[$i + 1]->test(Token::NAME_TYPE, ['one', 'nth'])) {
+                continue;
+            }
+
+            $end = $this->callEnd($tokens, $i + 2, $operator);
+
+            return $end < $lastEnd ? $end : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * The index after `(…)` when a call's arguments start at $i, else $i.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function callEnd(array $tokens, int $i, int $limit): int
+    {
+        if (! isset($tokens[$i]) || ! $tokens[$i]->test(Token::PUNCTUATION_TYPE, '(')) {
+            return $i;
+        }
+
+        $depth = 0;
+
+        for ($j = $i; $j < $limit; $j++) {
+            if ($tokens[$j]->test(Token::PUNCTUATION_TYPE, ['(', '[', '{'])) {
+                $depth++;
+            } elseif ($tokens[$j]->test(Token::PUNCTUATION_TYPE, [')', ']', '}']) && --$depth === 0) {
+                return $j + 1;
+            }
+        }
+
+        return $i;
     }
 
     /**
      * The name, or the name with a number added, that no variable in the template uses yet.
      *
      * @param  list<Token>  $tokens
+     * @param  list<string>  $taken  Names already picked for the same fix
      */
-    private function unusedVariableName(array $tokens, string $name): string
+    private function unusedVariableName(array $tokens, string $name, array $taken = []): string
     {
-        $used = [];
+        $used = array_fill_keys($taken, true);
 
         foreach ($tokens as $i => $token) {
             if (

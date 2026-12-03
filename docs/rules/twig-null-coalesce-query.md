@@ -44,25 +44,29 @@ template as written.
 
 If you are an agent that got this error, for example from a pre-commit check:
 
-1. Take every error with the identifier `craftcms.twigNullCoalesceQuery`. The
+1. Take the errors with the identifier `craftcms.twigNullCoalesceQuery`. Each
    message gives the file, the line, and after "Fix:" the exact text to
-   replace and what to replace it with.
-2. Apply each fix as given. Where the fix says to add a `{% set %}` "right
-   before the tag that contains it", put it before the start of that whole
-   `{% … %}` or `{{ … }}` tag, which can begin on an earlier line than the one
-   reported, and inside the same `{% for %}`, `{% if %}` or block as the tag.
-3. Keep what the template renders the same:
-   - Drop `?? null` or `?? []` only when the variable at the start of the
-     expression is always defined there, such as `entry`, `block` or a loop
-     variable. If it may be undefined, for example an optional variable passed
-     to an include, keep the fallback and set the query result to a variable
-     first instead.
+   replace, quoted as written in the template, and what to replace it with.
+2. Fix one error per line at a time, then run PHPStan again. Several `??` on
+   one line are reported separately, and their fixes overlap: after the first
+   fix the next error shows the rewritten line.
+3. Where a fix says to add a `{% set %}` before a tag, it names that tag and
+   the line it starts on, which can be earlier than the reported line.
+4. Keep what the template renders, and which queries run, the same:
+   - `??` also guards against `null` and undefined values earlier in the
+     expression. The message names the variable the expression starts from;
+     when that variable can be `null` or undefined there, use the guarded
+     form the message gives (`x ? x.field.one() : null`). `entry` on an entry
+     page and a block inside its own block template are always set.
+   - When the message says the expression sits in a condition (`? :`, `and`,
+     `or`), do not add the `{% set %}` unconditionally before the tag: that
+     runs the query when it did not run before, and can fail for elements
+     without that field. Split the tag into `{% if %}` and `{% else %}`
+     instead, and set the variable inside the branch.
    - Do not overwrite a variable that is read again later in the template
      with a different meaning.
-   - Where one line has several `??` with queries, every one is reported
-     separately. Give each query its own `{% set %}`.
-4. Run PHPStan again and repeat until no `craftcms.twigNullCoalesceQuery`
-   errors remain. Do not add these errors to an ignore list or the baseline.
+5. Repeat until no `craftcms.twigNullCoalesceQuery` errors remain. Do not add
+   these errors to an ignore list or the baseline.
 
 The rule cannot see what a variable holds. A field eager-loaded with `.with()`
 returns a collection, and `.one()` on it runs no query. Applying the fix there
