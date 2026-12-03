@@ -18,8 +18,8 @@ The rule reports a `??` whose left side calls `all`, `one`, `ids` or `collect`,
 with or without parentheses, or `nth`, `count`, `exists`, `column`, `scalar`,
 `sum`, `average`, `min` or `max` with parentheses. Without parentheses, such as
 `field.min` or `settings.max`, those are usually fields or settings, not queries.
-It reads templates with Twig's own lexer, from Twig 3 before and after 3.21,
-which changed how operators are lexed and added the null-safe `?.`.
+It reads templates with Twig's own lexer; the extension requires Twig 3.31.1
+or newer.
 
 ## The fix
 
@@ -94,7 +94,7 @@ If you are an agent that got this error, for example from a pre-commit check:
      `strict_variables` (devMode). A non-query call before the query, such as
      `eagerly()`, runs again for the check; it only builds the query.
    - When the expression only runs under a condition (`? :`, `and`, `or`,
-     `?:`, the right of another `??`, or an `{% elseif %}` after earlier
+     the right of another `??`, or an `{% elseif %}` after earlier
      branches), the fix puts all of those conditions in the new `{% set %}`
      (`{% set queriedImage = cond and (…) ? query : null %}`), so the query
      still only runs when it did before. Keep them.
@@ -106,14 +106,24 @@ If you are an agent that got this error, for example from a pre-commit check:
      names make that unlikely.
 6. Some code cannot be rewritten mechanically. Then the message says "rewrite
    this one by hand" and why: a query inside an arrow function (`=>`), in a
-   `{% case %}`, in a condition that runs a query itself, inside a subscript or
-   method argument that the `??` also guards (`labels[entry.type.one().slug] ?? x`),
-   in a tag that a `{% set %}` cannot go before, or code the rule cannot quote
+   `{% case %}`, in a condition that runs a query itself or uses `?:` or
+   `xor`, inside a subscript or method argument that the `??` also guards
+   (`labels[entry.type.one().slug] ?? x`), after parentheses or `attribute()`
+   that the `??` also guards (`(entry.image).one()`), in a tag that a
+   `{% set %}` cannot go before, in a tag whose syntax the rule does not know
+   (such as `{% cache %}` or `{% redirect %}`), or code the rule cannot quote
    exactly. Rewrite it so the query runs once, and only when it ran before,
    for example with a `{% for %}` loop instead of `map`/`filter`, or
    `{% if %}`/`{% elseif %}` instead of `{% switch %}`, then run PHPStan again.
 7. Repeat until no `craftcms.twigNullCoalesceQuery` errors remain. Do not add
    these errors to an ignore list or the baseline.
+
+The `(… ?? null) ?` check tests that the chain before the query is set and
+not empty, not that it has the query method or key: where `??` gave the
+fallback because, say, `counts` has no `all` key or `image` is a string, the
+fixed code calls the method and, with `strict_variables` (devMode), throws.
+In a Craft template the chain before `.one()` is normally an element query or
+`null`, so this does not come up there.
 
 The rule cannot see what a variable holds. A field eager-loaded with `.with()`
 returns a collection, and `.one()` on it runs no query. Applying the fix there

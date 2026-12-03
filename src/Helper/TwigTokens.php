@@ -145,14 +145,21 @@ final class TwigTokens
         return $this->offsets[$i][0] ?? null;
     }
 
+    /**
+     * Whether $i opens a group: a bracket, or the `#{` of a string
+     * interpolation, which is an expression boundary like a bracket.
+     */
     public function isOpener(int $i): bool
     {
-        return $this->is($i, Token::PUNCTUATION_TYPE, ['(', '[', '{']);
+        return $this->is($i, Token::PUNCTUATION_TYPE, ['(', '[', '{']) || $this->is($i, Token::INTERPOLATION_START_TYPE);
     }
 
+    /**
+     * Whether $i closes a group: a bracket, or the `}` that ends a string interpolation.
+     */
     public function isCloser(int $i): bool
     {
-        return $this->is($i, Token::PUNCTUATION_TYPE, [')', ']', '}']);
+        return $this->is($i, Token::PUNCTUATION_TYPE, [')', ']', '}']) || $this->is($i, Token::INTERPOLATION_END_TYPE);
     }
 
     public function isTagStart(int $i): bool
@@ -365,6 +372,11 @@ final class TwigTokens
         $i = $operator - 1;
 
         while ($i >= 0) {
+            // A string with `#{…}` in it is not part of a chain.
+            if ($this->is($i, Token::INTERPOLATION_END_TYPE)) {
+                break;
+            }
+
             if ($this->isCloser($i)) {
                 $open = $this->groupStart($i);
 

@@ -33,6 +33,17 @@ final class TwigNullCoalesceFix
     private const NO_SET_BEFORE = ['macro', 'block', 'extends', 'use', 'import', 'from', 'deprecated', 'types', 'guard'];
 
     /**
+     * The `?:` operator: Twig 3.21 and later lex `? :` as one operator.
+     */
+    private const ELVIS = ['?:', '? :'];
+
+    /**
+     * Tags whose expression the rule knows where it starts, so that it can
+     * tell under which conditions code in it runs.
+     */
+    private const KNOWN_TAGS = ['set', 'if', 'elseif', 'for', 'nav', 'include', 'embed', 'do', 'with', 'switch', 'paginate'];
+
+    /**
      * Whether code quoted for the current error spans several lines.
      */
     private bool $collapsed = false;
@@ -171,9 +182,9 @@ final class TwigNullCoalesceFix
         $open = $this->quote($start - 4, $start - 3);
         $close = $this->quote($end, $end + 1);
 
-        // `{% set entry = entry.parent.one() ?? entry %}`: the right side reads the
-        // old value, so the query result needs a name of its own.
-        $readsOld = in_array($setVariable, $t->variables($operator + 1, $end), true);
+        // `{% set entry = entry.parent.one() ?? entry %}` or `{% set i = entry.items.all()[i] ?? x %}`:
+        // the code after the query reads the old value, so the query result needs a name of its own.
+        $readsOld = in_array($setVariable, $t->variables($segment['end'], $end), true);
         $target = $readsOld ? $this->newName($this->variableName($start, $segment['end'])) : $setVariable;
 
         return sprintf(
@@ -181,7 +192,7 @@ final class TwigNullCoalesceFix
             $this->replaced($start - 4, $end + 1),
             $open, $target, $this->segmentValue($segment, '', [], 'null'), $close,
             $open, $setVariable, $target, $this->quote($segment['end'], $operator), $right, $close,
-            $readsOld ? sprintf(' The query result gets a name of its own because the right side of ?? reads the old "%s".', $setVariable) : '',
+            $readsOld ? sprintf(' The query result gets a name of its own because the code after the query reads the old "%s".', $setVariable) : '',
             $this->checkNote(),
         );
     }
@@ -219,9 +230,15 @@ final class TwigNullCoalesceFix
             }
         }
 
-        // `craft.entries.section('news')` is never null: nothing to guard.
-        if ($t->is($start, Token::NAME_TYPE, 'craft') && $unguarded === -1) {
-            $unguarded = count($parts) - 1;
+        // `(entry.image).one()` and `attribute(entry, 'image').one()`: ?? also
+        // guards the chain inside, which a variable for it would not.
+        [$firstStart, $firstEnd] = $parts[0];
+
+        if (
+            ($t->is($firstStart, Token::PUNCTUATION_TYPE, '(') && $this->endsWithAttribute($firstStart + 1, $firstEnd - 1))
+            || ($t->is($firstStart, Token::NAME_TYPE, 'attribute') && $t->is($firstStart + 1, Token::PUNCTUATION_TYPE, '('))
+        ) {
+            throw $this->byHand(sprintf('?? also guards the chain inside "%s": with strict_variables (devMode), an undefined variable or a null or missing attribute there gives the fallback instead of an error. Write the chain without the parentheses or attribute(), and run PHPStan again for a fix.', $this->quote($firstStart, $firstEnd)));
         }
 
         $segments = [];
@@ -256,6 +273,17 @@ final class TwigNullCoalesceFix
         }
 
         return $segments;
+    }
+
+    /**
+     * Whether the code between $from and $to is a chain that does not end
+     * with a filter: ?? guards its attributes like those outside the group.
+     */
+    private function endsWithAttribute(int $from, int $to): bool
+    {
+        $parts = $this->tokens->chain($from, $to);
+
+        return $parts !== null && ! $this->tokens->is($parts[count($parts) - 1][0], Token::PUNCTUATION_TYPE, '|');
     }
 
     /**
@@ -354,6 +382,10 @@ final class TwigNullCoalesceFix
             throw $this->byHand(sprintf('a {%% set %%} cannot go right before the "{%% %s %%}" tag it is in.', $name));
         }
 
+        if (! in_array($name, self::KNOWN_TAGS, true)) {
+            throw $this->byHand(sprintf('the rule does not know the syntax of the "{%% %s %%}" tag it is in, so it cannot tell under which conditions this expression runs. Set the query result in a variable before the tag, under the same conditions, and use that variable with ??.', $name));
+        }
+
         return [sprintf('right before the "{%% %s %%}" tag that contains it, which starts on line %d', $name, $line), [], $open];
     }
 
@@ -443,12 +475,20 @@ final class TwigNullCoalesceFix
                 continue;
             }
 
+            if ($t->is($i, Token::OPERATOR_TYPE, self::ELVIS) || ($t->is($i, Token::PUNCTUATION_TYPE, ':') && $t->is($i - 1, Token::PUNCTUATION_TYPE, '?'))) {
+                throw $this->elvis();
+            }
+
             if ($t->is($i, Token::PUNCTUATION_TYPE, ':')) {
-                $i = $this->addCondition($conditions, $this->matchingQuestionMark($i, $floor), 'ternary', true, $floor);
+                $question = $this->matchingQuestionMark($i, $floor);
+
+                if ($t->is($question + 1, Token::PUNCTUATION_TYPE, ':')) {
+                    throw $this->elvis();
+                }
+
+                $i = $this->addCondition($conditions, $question, 'ternary', true, $floor);
             } elseif ($t->is($i, Token::PUNCTUATION_TYPE, '?')) {
                 $i = $this->addCondition($conditions, $i, 'ternary', false, $floor);
-            } elseif ($t->is($i, Token::OPERATOR_TYPE, '?:')) {
-                $i = $this->addCondition($conditions, $i, 'ternary', true, $floor);
             } elseif ($t->is($i, Token::OPERATOR_TYPE, 'and')) {
                 $i = $this->addCondition($conditions, $i, 'and', false, $floor);
             } elseif ($t->is($i, Token::OPERATOR_TYPE, 'or')) {
@@ -495,6 +535,10 @@ final class TwigNullCoalesceFix
         $hasOr = false;
 
         for ($i = $start; $i < $at; $i++) {
+            if ($t->is($i, Token::OPERATOR_TYPE, ['xor', ...self::ELVIS]) || ($t->is($i, Token::PUNCTUATION_TYPE, '?') && $t->is($i + 1, Token::PUNCTUATION_TYPE, ':'))) {
+                throw $this->byHand(sprintf('it only runs depending on "%s", and the rule cannot tell exactly how "xor" or "?:" there combines with the other conditions in every Twig version.', $condition));
+            }
+
             if ($t->isOpener($i)) {
                 $i = ($t->groupEnd($i) ?? $at) - 1;
             } elseif ($t->is($i, Token::OPERATOR_TYPE, 'or')) {
@@ -521,7 +565,7 @@ final class TwigNullCoalesceFix
                 $t->isOpener($i)
                 || $t->is($i, Token::PUNCTUATION_TYPE, [',', '?', ':'])
                 || $t->is($i, Token::ARROW_TYPE)
-                || $t->is($i, Token::OPERATOR_TYPE, ['?:', '='])
+                || $t->is($i, Token::OPERATOR_TYPE, [...self::ELVIS, '='])
                 || ($level === 'and' && $t->is($i, Token::OPERATOR_TYPE, 'or'))
             ) {
                 return $i + 1;
@@ -736,6 +780,11 @@ final class TwigNullCoalesceFix
     private function quotedSeveralLines(): bool
     {
         return $this->collapsed;
+    }
+
+    private function elvis(): RuntimeException
+    {
+        return $this->byHand('it only runs depending on a "?:", and Twig versions differ in how "?:" combines with "? :" and other operators, so the rule cannot give a condition that is right in every version.');
     }
 
     private function unclear(): RuntimeException
