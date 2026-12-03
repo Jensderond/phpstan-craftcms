@@ -9,6 +9,7 @@ Extension for PHPStan for better support for Craft CMS. The following features a
 - Dependency injection container support for `Craft::$container->get()`
 - Recognises custom field handles as properties on `Element` and `ElementQuery`, including handle overrides from entry-type field layouts (read from your project config)
 - Validates the `action` value of Twig `actionInput()` calls against discovered controller routes (including shorthand routes for controller default actions)
+- Reports element queries on the left side of `??` in Twig templates, such as `block.image.one() ?? null`, which run their query twice
 
 ## Install
 
@@ -46,8 +47,36 @@ parameters:
 
 - `yii2.config_path` — path to your Yii/Craft application config used to build the service and route maps.
 - `craftcms.projectConfigPath` — path to the Craft project config directory; used to collect custom field handles and entry-type handle overrides.
-- `craftActionInput.templatePaths` — directories scanned for Twig `actionInput()` calls.
+- `craftActionInput.templatePaths` — directories scanned for Twig templates, both for `actionInput()` calls and for element queries before `??`.
 - `craftActionInput.handleMap` — optional map of additional handle aliases used when resolving `actionInput()` values to controllers.
+
+## Element queries before `??` in Twig
+
+Twig compiles `a ?? b` to `(a is defined and a is not null) ? a : b` unless `a`
+is a plain variable, so it evaluates the left side twice when it is not null.
+An element query there runs twice:
+
+```twig
+{# Two identical queries when the block has an image #}
+{% set image = block.image.one() ?? fallbackImage %}
+```
+
+The rule reports a `??` whose left side calls `all`, `one`, `nth`, `ids`,
+`count`, `exists`, `collect`, `column`, `scalar`, `sum`, `average`, `min` or
+`max` (with or without parentheses), with the identifier
+`craftcms.twigNullCoalesceQuery`. Set the result to a variable first:
+
+```twig
+{% set image = block.image.one() %}
+{% set image = image ?? fallbackImage %}
+```
+
+`one()` and `nth()` already return `null` when nothing matches, and `all()`
+returns an empty array, so a `?? null` or `?? []` after them can go.
+
+The rule reads templates without knowing what each variable holds, so it also
+reports a `??` after a field that was eager-loaded with `.with()`, where `.one()`
+reads from a collection and runs no query. Ignore those with the identifier.
 
 ## Credits
 

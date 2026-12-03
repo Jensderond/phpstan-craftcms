@@ -7,15 +7,13 @@ namespace Jensderond\PhpstanCraftcms\Rule;
 use Jensderond\PhpstanCraftcms\Collector\ControllerActionCollector;
 use Jensderond\PhpstanCraftcms\Helper\ActionRouteMap;
 use Jensderond\PhpstanCraftcms\Helper\ActionRouteResolver;
+use Jensderond\PhpstanCraftcms\Helper\TwigTemplateFinder;
 use PhpParser\Node;
 use PHPStan\Analyser\Scope;
 use PHPStan\Node\CollectedDataNode;
 use PHPStan\Rules\Rule;
 use PHPStan\Rules\RuleError;
 use PHPStan\Rules\RuleErrorBuilder;
-use RecursiveDirectoryIterator;
-use RecursiveIteratorIterator;
-use SplFileInfo;
 
 /**
  * Validates that actionInput() calls in Twig templates reference valid controller action routes.
@@ -75,41 +73,11 @@ final class TwigActionInputRule implements Rule
         /** @var list<RuleError> $errors */
         $errors = [];
 
-        foreach ($this->templatePaths as $templatePath) {
-            if (! is_dir($templatePath)) {
-                continue;
-            }
-
-            $this->scanDirectory($templatePath, $validRoutes, $errors);
+        foreach (TwigTemplateFinder::find($this->templatePaths) as $filePath) {
+            $this->scanTwigFile($filePath, $validRoutes, $errors);
         }
 
         return $errors;
-    }
-
-    /**
-     * @param  array<string, true>  $validRoutes
-     * @param  list<RuleError>  $errors
-     */
-    private function scanDirectory(string $directory, array $validRoutes, array &$errors): void
-    {
-        $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($directory),
-        );
-
-        /** @var SplFileInfo $file */
-        foreach ($iterator as $file) {
-            if ($file->getExtension() !== 'twig') {
-                continue;
-            }
-
-            $realPath = $file->getRealPath();
-
-            if ($realPath === false) {
-                continue;
-            }
-
-            $this->scanTwigFile($realPath, $validRoutes, $errors);
-        }
     }
 
     /**

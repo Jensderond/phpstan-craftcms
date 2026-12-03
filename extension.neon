@@ -69,7 +69,17 @@ services:
 		tags:
 			- phpstan.collector
 	-
+		class: Jensderond\PhpstanCraftcms\Collector\AnalysedFileCollector
+		tags:
+			- phpstan.collector
+	-
 		class: Jensderond\PhpstanCraftcms\Rule\TwigActionInputRule
+		arguments:
+			templatePaths: %craftActionInput.templatePaths%
+		tags:
+			- phpstan.rules.rule
+	-
+		class: Jensderond\PhpstanCraftcms\Rule\TwigNullCoalesceQueryRule
 		arguments:
 			templatePaths: %craftActionInput.templatePaths%
 		tags:
