@@ -19,6 +19,8 @@ Via Composer
 $ composer require --dev jensderond/phpstan-craftcms
 ```
 
+It needs PHPStan 2.1 and Twig 3.31.1 or newer, so Craft CMS 5.12.4 or newer.
+
 ## Usage
 
 Add `phpstan-craftcms` to the project `phpstan.neon` / `phpstan.neon.dist`:

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Jensderond\PhpstanCraftcms\Rule;
 
+use Exception;
 use Jensderond\PhpstanCraftcms\Helper\TwigNullCoalesceFix;
 use Jensderond\PhpstanCraftcms\Helper\TwigTemplateFinder;
 use Jensderond\PhpstanCraftcms\Helper\TwigTokens;
@@ -83,26 +84,19 @@ final class TwigNullCoalesceQueryRule implements Rule
             return [];
         }
 
-        $tokens = new TwigTokens($contents, $this->tokenize($contents, $filePath));
-        $fix = new TwigNullCoalesceFix($tokens);
-        $found = [];
-        $perTag = [];
+        // As the lexer does, so that the tokens can be found in the source.
+        $contents = str_replace(["\r\n", "\r"], "\n", $contents);
 
-        foreach ($tokens->tokens as $index => $token) {
-            if (! $tokens->is($index, Token::OPERATOR_TYPE, '??')) {
-                continue;
-            }
-
-            $described = $fix->describe($index);
-
-            if ($described !== null) {
-                $tag = $tokens->tagStart($index);
-                $found[] = [$token->getLine(), $tag, ...$described];
-                $perTag[$tag] = ($perTag[$tag] ?? 0) + 1;
-            }
+        try {
+            $found = $this->find($contents, $filePath);
+        } catch (Exception) {
+            // Such as a token type that a later Twig version adds: skip this
+            // template rather than fail the whole PHPStan run.
+            return [];
         }
 
         $errors = [];
+        $perTag = array_count_values(array_column($found, 1));
 
         foreach ($found as [$line, $tag, $query, $suggestion]) {
             if ($perTag[$tag] > 1) {
@@ -123,6 +117,30 @@ final class TwigNullCoalesceQueryRule implements Rule
         }
 
         return $errors;
+    }
+
+    /**
+     * @return list<array{int, int, string, string}> The line, the tag start, the query and the fix of each error
+     */
+    private function find(string $contents, string $filePath): array
+    {
+        $tokens = new TwigTokens($contents, $this->tokenize($contents, $filePath));
+        $fix = new TwigNullCoalesceFix($tokens);
+        $found = [];
+
+        foreach ($tokens->tokens as $index => $token) {
+            if (! $tokens->is($index, Token::OPERATOR_TYPE, '??')) {
+                continue;
+            }
+
+            $described = $fix->describe($index);
+
+            if ($described !== null) {
+                $found[] = [$token->getLine(), $tokens->tagStart($index), ...$described];
+            }
+        }
+
+        return $found;
     }
 
     /**

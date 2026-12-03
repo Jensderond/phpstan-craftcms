@@ -85,6 +85,11 @@ final class TwigNullCoalesceFix
         $end = $t->rightOperandEnd($operator + 1);
         $label = $t->oneLine($start, $operator) ?? $t->rebuild($start, $operator);
 
+        // PHPStan cannot print a message that is not valid UTF-8, such as a Latin-1 template.
+        if (preg_match('//u', $label) !== 1) {
+            $label = (string) preg_replace('/[\x80-\xff]+/', '?', $label);
+        }
+
         try {
             $fix = $this->fix($start, $operator, $end).$this->chainNote($operator, $end);
         } catch (RuntimeException $byHand) {
@@ -416,6 +421,7 @@ final class TwigNullCoalesceFix
                     throw $this->byHand(sprintf('it only runs when the earlier condition "%s" is false, and that condition runs a query itself, so a {%% set %%} before the {%% if %%} guarded by it would run that query again.', $condition));
                 }
 
+                $this->checkCopyable($i + 2, $t->tagEnd($i), $condition, 'false');
                 $conditions[] = [$this->negate($condition), false];
 
                 if ($tag === 'if') {
@@ -445,6 +451,8 @@ final class TwigNullCoalesceFix
         $t = $this->tokens;
         $floor = $this->floor($tagStart, $from);
         $conditions = [];
+        // Whether the walk passed a unary operator since it left the last group
+        $unary = false;
 
         for ($i = $from - 1; $i >= $floor; $i--) {
             if ($t->isCloser($i)) {
@@ -455,7 +463,14 @@ final class TwigNullCoalesceFix
 
             // Leaving the group the expression is in
             if ($t->isOpener($i)) {
+                $this->checkNullSafe($i);
+                $unary = false;
+
                 continue;
+            }
+
+            if ($this->isUnary($i)) {
+                $unary = true;
             }
 
             if ($t->is($i, Token::ARROW_TYPE)) {
@@ -470,6 +485,8 @@ final class TwigNullCoalesceFix
                     break;
                 }
 
+                $this->checkNullSafe($opener);
+                $unary = false;
                 $i = $opener;
 
                 continue;
@@ -493,6 +510,10 @@ final class TwigNullCoalesceFix
                 $i = $this->addCondition($conditions, $i, 'and', false, $floor);
             } elseif ($t->is($i, Token::OPERATOR_TYPE, 'or')) {
                 $i = $this->addCondition($conditions, $i, 'or', true, $floor);
+            } elseif ($t->is($i, Token::OPERATOR_TYPE, '??') && $unary) {
+                // `a ?? not b * c`: `not` takes more than the next operand, so
+                // the right side of `??` is longer than the rule can tell.
+                throw $this->byHand(sprintf('it is after the "%s ??" there, and a unary operator (not, - or +) in between makes it unclear whether it is on the right of that ??, which only runs when the left is null.', $this->quote($t->leftOperandStart($i), $i)));
             } elseif ($t->is($i, Token::OPERATOR_TYPE, '??') && $t->rightOperandEnd($i + 1) > $from) {
                 // On the right of `a ?? b ??`: runs only when those are null.
                 $chainStart = $t->leftOperandStart($i);
@@ -507,6 +528,7 @@ final class TwigNullCoalesceFix
                     throw new RuntimeException(sprintf('fix the error for "%s ??" on this line first, then run PHPStan again: this expression is on its right and only runs when that query finds nothing, and the rewritten line gets a fix of its own.', $chain));
                 }
 
+                $this->checkCopyable($chainStart, $i, $chain, 'null');
                 $conditions[] = [sprintf('(%s ?? null) is null', $chain), false];
                 $i = $chainStart;
             }
@@ -532,6 +554,8 @@ final class TwigNullCoalesceFix
             throw $this->byHand(sprintf('it only runs when "%s" is %s, and that condition runs a query itself, so a {%% set %%} guarded by it would run that query again.', $condition, $negate ? 'false' : 'true'));
         }
 
+        $this->checkCopyable($start, $at, $condition, $negate ? 'false' : 'true');
+
         $hasOr = false;
 
         for ($i = $start; $i < $at; $i++) {
@@ -549,6 +573,62 @@ final class TwigNullCoalesceFix
         $conditions[] = $negate ? [$this->negate($condition), false] : [$condition, $hasOr];
 
         return $start;
+    }
+
+    /**
+     * A condition is copied into the `{% set %}`, so it runs once more there.
+     * That is only the same when it has no function, method or filter call,
+     * such as `random()` or `craft.app.session.getFlash()`.
+     */
+    private function checkCopyable(int $from, int $to, string $condition, string $when): void
+    {
+        $t = $this->tokens;
+
+        for ($i = $from; $i < $to; $i++) {
+            if (
+                $t->is($i, Token::PUNCTUATION_TYPE, '|')
+                || ($i > $from && $t->is($i, Token::PUNCTUATION_TYPE, '(') && ($t->is($i - 1, Token::NAME_TYPE) || $t->isCloser($i - 1)))
+            ) {
+                throw $this->byHand(sprintf('it only runs when "%s" is %s, and a {%% set %%} guarded by that condition would evaluate it again, which is only the same when it calls no function, method or filter.', $condition, $when));
+            }
+        }
+    }
+
+    /**
+     * When the group that opens at $opener holds the arguments or subscript of
+     * a chain with `?.` before it: Twig skips them when the receiver is null,
+     * so a {% set %} before the tag would run the query when it did not before.
+     */
+    private function checkNullSafe(int $opener): void
+    {
+        $t = $this->tokens;
+
+        for ($i = $t->leftOperandStart($opener); $i < $opener; $i++) {
+            if ($t->isOpener($i)) {
+                $i = ($t->groupEnd($i) ?? $opener) - 1;
+            } elseif ($t->is($i, Token::PUNCTUATION_TYPE, '?.')) {
+                throw $this->byHand(sprintf('it is in the arguments or subscript after "%s", which Twig skips when the receiver of ?. is null, so a {%% set %%} before the tag would run the query when it did not before.', $this->quote($t->leftOperandStart($opener), $opener)));
+            }
+        }
+    }
+
+    /**
+     * Whether $i is the unary `not`, `-` or `+`.
+     */
+    private function isUnary(int $i): bool
+    {
+        $t = $this->tokens;
+
+        if ($t->is($i, Token::OPERATOR_TYPE, 'not')) {
+            return true;
+        }
+
+        return $t->is($i, Token::OPERATOR_TYPE, ['-', '+'])
+            && ! $t->is($i - 1, Token::NAME_TYPE)
+            && ! $t->is($i - 1, Token::NUMBER_TYPE)
+            && ! $t->is($i - 1, Token::STRING_TYPE)
+            && ! $t->is($i - 1, Token::INTERPOLATION_END_TYPE)
+            && ! $t->isCloser($i - 1);
     }
 
     /**
@@ -768,6 +848,11 @@ final class TwigNullCoalesceFix
 
         if ($code === null) {
             throw $this->byHand('the rule cannot quote this code exactly as it is written in the template, so it gives no exact replacement.');
+        }
+
+        // PHPStan cannot print a message that is not valid UTF-8.
+        if (preg_match('//u', $code) !== 1) {
+            throw $this->byHand('the code is not valid UTF-8 (the template may be saved in another encoding, such as Latin-1), so the rule cannot quote it exactly.');
         }
 
         if ($this->tokens->spansLines($from, $to)) {

@@ -612,15 +612,21 @@ final class TwigTokens
             }
 
             if ($type === Token::TEXT_TYPE) {
+                // The text starts at the cursor, or after whitespace, comments and
+                // {% verbatim %} or {% line %} tags there that the lexer skipped.
+                // Searching for it instead could find it inside a comment.
                 $value = (string) $token->getValue();
-                $position = strpos($this->source, $value, $cursor);
 
-                if ($position === false) {
-                    return;
+                while (substr($this->source, $cursor, strlen($value)) !== $value) {
+                    if (preg_match('/\s|\{#.*?#\}|\{%[-~]?\s*(?:end)?verbatim\s*[-~]?%\}|\{%[-~]?\s*line\s+\d+\s*[-~]?%\}/As', $this->source, $match, 0, $cursor) !== 1) {
+                        return;
+                    }
+
+                    $cursor += strlen($match[0]);
                 }
 
-                $this->offsets[$i] = [$position, $position + strlen($value)];
-                $cursor = $position + strlen($value);
+                $this->offsets[$i] = [$cursor, $cursor + strlen($value)];
+                $cursor += strlen($value);
 
                 continue;
             }

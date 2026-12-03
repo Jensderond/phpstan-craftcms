@@ -97,7 +97,11 @@ If you are an agent that got this error, for example from a pre-commit check:
      the right of another `??`, or an `{% elseif %}` after earlier
      branches), the fix puts all of those conditions in the new `{% set %}`
      (`{% set queriedImage = cond and (…) ? query : null %}`), so the query
-     still only runs when it did before. Keep them.
+     still only runs when it did before. Keep them. The conditions are copied,
+     so they run once more in the `{% set %}`: the rule only copies a
+     condition without function, method or filter calls (`show`,
+     `item.type.handle == 'partner'`), which gives the same result when it
+     runs again.
    - Use the variable names the fix gives. They start with `queried` and are
      not used anywhere in the template. A `{% set %}` is also visible to
      templates that share the context, such as an `{% include %}` without
@@ -106,13 +110,17 @@ If you are an agent that got this error, for example from a pre-commit check:
      names make that unlikely.
 6. Some code cannot be rewritten mechanically. Then the message says "rewrite
    this one by hand" and why: a query inside an arrow function (`=>`), in a
-   `{% case %}`, in a condition that runs a query itself or uses `?:` or
-   `xor`, inside a subscript or method argument that the `??` also guards
-   (`labels[entry.type.one().slug] ?? x`), after parentheses or `attribute()`
-   that the `??` also guards (`(entry.image).one()`), in a tag that a
-   `{% set %}` cannot go before, in a tag whose syntax the rule does not know
-   (such as `{% cache %}` or `{% redirect %}`), or code the rule cannot quote
-   exactly. Rewrite it so the query runs once, and only when it ran before,
+   `{% case %}`, in a condition that runs a query itself, calls a function,
+   method or filter (`random()`, `items|length`), or uses `?:` or `xor`,
+   inside a subscript or method argument that the `??` also guards
+   (`labels[entry.type.one().slug] ?? x`), in the arguments or subscript
+   after a `?.` (`category?.getLink(entry.image.one().title ?? 'x')`), after
+   another `??` with `not`, `-` or `+` in between, after parentheses or
+   `attribute()` that the `??` also guards (`(entry.image).one()`), in a tag
+   that a `{% set %}` cannot go before, in a tag whose syntax the rule does
+   not know (such as `{% cache %}` or `{% redirect %}`), or code the rule
+   cannot quote exactly, such as a template that is not valid UTF-8. Rewrite
+   it so the query runs once, and only when it ran before,
    for example with a `{% for %}` loop instead of `map`/`filter`, or
    `{% if %}`/`{% elseif %}` instead of `{% switch %}`, then run PHPStan again.
 7. Repeat until no `craftcms.twigNullCoalesceQuery` errors remain. Do not add
