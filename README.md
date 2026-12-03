@@ -67,6 +67,21 @@ templates/_blocks/logo-slider.twig:30:Element query "item.partner.one().image.on
 See [docs/rules/twig-null-coalesce-query.md](docs/rules/twig-null-coalesce-query.md)
 for the details and the agent instructions.
 
+## Development
+
+``` bash
+$ composer install
+$ composer test
+```
+
+`composer test` runs the regression suite of the Twig `??` rule in
+`tests/twig-null-coalesce`: it applies each fix literally, renders the template
+before and after with `strict_variables` off and on, and checks that the output
+is the same and that no query runs more often than before. To run it against
+another install, such as an older Twig, pass `--vendor=<dir>` with a directory
+whose autoloader loads this package:
+`php tests/twig-null-coalesce/run.php --vendor=../other-project`.
+
 ## Credits
 
 - [studio-stomp/phpstan-craftcms](https://github.com/studio-stomp/phpstan-craftcms)

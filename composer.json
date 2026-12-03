@@ -23,7 +23,8 @@
 		}
 	],
 	"scripts": {
-		"lint": "pint"
+		"lint": "pint",
+		"test": "php tests/twig-null-coalesce/run.php"
 	},
 	"config": {
 		"allow-plugins": {
