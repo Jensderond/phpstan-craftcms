@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Jensderond\PhpstanCraftcms\Rule;
 
+use Jensderond\PhpstanCraftcms\Collector\AnalysedFileCollector;
 use Jensderond\PhpstanCraftcms\Collector\ControllerActionCollector;
 use Jensderond\PhpstanCraftcms\Helper\ActionRouteMap;
 use Jensderond\PhpstanCraftcms\Helper\ActionRouteResolver;
@@ -14,6 +15,8 @@ use PHPStan\Node\CollectedDataNode;
 use PHPStan\Rules\Rule;
 use PHPStan\Rules\RuleError;
 use PHPStan\Rules\RuleErrorBuilder;
+use ReflectionException;
+use ReflectionProperty;
 
 /**
  * Validates that actionInput() calls in Twig templates reference valid controller action routes.
@@ -41,16 +44,16 @@ final class TwigActionInputRule implements Rule
      */
     public function processNode(Node $node, Scope $scope): array
     {
+        // PHPStan only runs this rule when some collector collected data.
+        // AnalysedFileCollector, which the Twig ?? rule needs, always does, so
+        // only run when another collector did too, as without it.
+        if (! self::hasOtherCollectedData($node)) {
+            return [];
+        }
+
         // Gather all collected controller actions
         /** @var array<string, list<array{string, list<string>}>> $collectedData */
         $collectedData = $node->get(ControllerActionCollector::class);
-
-        // Without the project's own controllers, as in a run on a few changed
-        // files, module routes would look invalid. AnalysedFileCollector makes
-        // this rule run on every analysis, so skip it then, as before.
-        if ($collectedData === []) {
-            return [];
-        }
 
         /** @var array<string, list<string>> $controllerActions */
         $controllerActions = [];
@@ -85,6 +88,32 @@ final class TwigActionInputRule implements Rule
         }
 
         return $errors;
+    }
+
+    /**
+     * Whether a collector other than AnalysedFileCollector collected data.
+     */
+    private static function hasOtherCollectedData(CollectedDataNode $node): bool
+    {
+        try {
+            // Reads PHPStan's own node, not analysed code, so runtime reflection is right here.
+            // @phpstan-ignore phpstanApi.runtimeReflection
+            $collectedData = (new ReflectionProperty(CollectedDataNode::class, 'collectedData'))->getValue($node);
+        } catch (ReflectionException) {
+            return true;
+        }
+
+        if (! is_array($collectedData)) {
+            return true;
+        }
+
+        foreach ($collectedData as $perCollector) {
+            if (! is_array($perCollector) || array_diff_key($perCollector, [AnalysedFileCollector::class => true]) !== []) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
