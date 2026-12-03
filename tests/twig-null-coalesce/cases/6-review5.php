@@ -80,6 +80,21 @@ return (function (): array {
             fn () => ['entry' => e(['next' => e(['heroImage' => q(y(['url' => 'H']))])])],
             fn () => ['entry' => e(['next' => null])],
         ], ['fixed' => "{% set img = (entry.next.heroImage ?? null) ? entry.next.heroImage.one() : null %}{{ img.url ?? '-' }}"]),
+        // Element query criteria methods only build the query, so the check may repeat them.
+        'criteria methods in the receiver' => $fix("{% set n = craft.entries.section('news').limit(1).one() ?? null %}{{ n ?? 'none' }}", [
+            fn () => ['craft' => e(['entries' => q('N')])],
+            fn () => ['craft' => e(['entries' => q(null)])],
+        ], ['fixed' => "{% set n = (craft.entries.section('news').limit(1) ?? null) ? craft.entries.section('news').limit(1).one() : null %}{{ n ?? 'none' }}"]),
+        'eagerly() in the receiver' => $fix("{% set image = block.image.eagerly().one ?? null %}{{ image ?? 'none' }}", [
+            fn () => [], fn () => ['block' => e([])], fn () => ['block' => e(['image' => q('I')])],
+        ]),
+        // ...but not when their arguments call something.
+        'criteria argument with a filter' => $byHand("{% set n = craft.entries.section(entry.handle|lower).one() ?? null %}{{ n ?? 'none' }}", [
+            fn () => ['entry' => e(['handle' => 'News']), 'craft' => e(['entries' => q('N')])],
+        ], ['would run again for each check']),
+        'unknown method in the receiver' => $byHand("{% set n = entry.related.featured(true).one() ?? null %}{{ n ?? 'none' }}", [
+            fn () => ['entry' => e(['related' => q('R')])],
+        ], ['would run again for each check']),
     ];
 
     $out = [];

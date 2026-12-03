@@ -315,16 +315,40 @@ final class TwigNullCoalesceFix
     }
 
     /**
+     * Element query methods that only set criteria: calling them again builds the
+     * same query without touching the database, so they may be repeated in the
+     * `(receiver ?? null) ?` check, such as `eagerly()` or `section('news')`.
+     */
+    private const CRITERIA_METHODS = [
+        'eagerly', 'with', 'section', 'sectionId', 'type', 'typeId', 'field', 'fieldId',
+        'id', 'uid', 'slug', 'uri', 'title', 'site', 'siteId', 'status', 'limit', 'offset',
+        'orderBy', 'inReverse', 'fixedOrder', 'unique', 'preferSites', 'relatedTo',
+        'andRelatedTo', 'notRelatedTo', 'level', 'descendantOf', 'ancestorOf', 'siblingOf',
+        'prevSiblingOf', 'nextSiblingOf', 'positionedBefore', 'positionedAfter', 'leaves',
+        'search', 'kind', 'volume', 'volumeId', 'folderId', 'filename', 'group', 'groupId',
+        'authorId', 'postDate', 'expiryDate', 'dateCreated', 'dateUpdated', 'owner', 'ownerId',
+        'primaryOwner', 'primaryOwnerId', 'drafts', 'revisions', 'trashed', 'where', 'andWhere',
+    ];
+
+    /**
      * The receiver between $from and $to is copied into the `(receiver ?? null) ?`
      * check, so it runs once more there and once in each check of ??. That is
      * only the same when it calls no function, method or filter, such as
      * `craft.app.entries.getEntryById(12)`, which looks up the entry each time.
+     * Element query criteria methods (CRITERIA_METHODS) are fine, as long as
+     * their arguments call nothing themselves.
      */
     private function checkReceiver(int $from, int $to): void
     {
         $t = $this->tokens;
 
         for ($i = $from; $i < $to; $i++) {
+            if ($this->isCriteriaCall($i, $from)) {
+                $i = ($t->groupEnd($i) ?? $to) - 1;
+
+                continue;
+            }
+
             if (
                 $t->is($i, Token::PUNCTUATION_TYPE, '|')
                 || ($i > $from && $t->is($i, Token::PUNCTUATION_TYPE, '(') && ($t->is($i - 1, Token::NAME_TYPE) || $t->isCloser($i - 1)))
@@ -332,6 +356,42 @@ final class TwigNullCoalesceFix
                 throw $this->byHand(sprintf('the fix would copy "%s" before the query into a "(… ?? null) ?" check, and the function, method or filter call there would run again for each check. Set the result of that call in a variable before the tag, under the same conditions, use that variable before the query, and run PHPStan again for a fix.', $this->quote($from, $to)));
             }
         }
+    }
+
+    /**
+     * Whether $i is the `(` of a criteria method call such as `.section('news')`
+     * whose arguments call no function, method, filter or query method.
+     */
+    private function isCriteriaCall(int $i, int $from): bool
+    {
+        $t = $this->tokens;
+
+        if (
+            $i < $from + 2
+            || ! $t->is($i, Token::PUNCTUATION_TYPE, '(')
+            || ! $t->is($i - 1, Token::NAME_TYPE, self::CRITERIA_METHODS)
+            || ! $t->isDot($i - 2)
+        ) {
+            return false;
+        }
+
+        $end = $t->groupEnd($i);
+
+        if ($end === null) {
+            return false;
+        }
+
+        for ($j = $i + 1; $j < $end - 1; $j++) {
+            if (
+                $t->is($j, Token::PUNCTUATION_TYPE, ['(', '|'])
+                || $t->isQueryName($j)
+                || $t->is($j, Token::INTERPOLATION_START_TYPE)
+            ) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private function checkNote(): string

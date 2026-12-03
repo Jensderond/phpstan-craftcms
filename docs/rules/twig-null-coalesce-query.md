@@ -93,8 +93,10 @@ If you are an agent that got this error, for example from a pre-commit check:
      against `null`, undefined and missing values before the query, also with
      `strict_variables` (devMode). The check repeats the chain before the
      query, so the rule gives no fix when that chain calls a function, method
-     or filter, such as `eagerly()` or `getEntryById(12)`: the call would run
-     again for each check.
+     or filter, such as `getEntryById(12)`: the call would run again for each
+     check. Element query criteria methods such as `eagerly()`, `section()`,
+     `with()` or `limit()` only build the query, so they may be repeated, as
+     long as their arguments call nothing.
    - When the expression only runs under a condition (`? :`, `and`, `or`,
      the right of another `??`, or an `{% elseif %}` after earlier
      branches), the fix puts all of those conditions in the new `{% set %}`
@@ -117,7 +119,8 @@ If you are an agent that got this error, for example from a pre-commit check:
    method or filter (`random()`, `items|length`), names a query method
    (`entry.gallery.count`, `entry.images.exists`), or uses `?:` or `xor`,
    after a function, method or filter call that the check would repeat
-   (`craft.app.entries.getEntryById(12).image.one()`, `block.image.eagerly().one()`),
+   (`craft.app.entries.getEntryById(12).image.one()`; criteria methods such as
+   `eagerly()` or `section('news')` are fine),
    inside a subscript or method argument that the `??` also guards
    (`labels[entry.type.one().slug] ?? x`), inside a subscript key that needs
    a new variable (`labels[entry.image.one().id ?? 0]`), in the arguments or
