@@ -88,6 +88,36 @@ The rule reads templates without knowing what each variable holds, so it also
 reports a `??` after a field that was eager-loaded with `.with()`, where `.one()`
 reads from a collection and runs no query. Ignore those with the identifier.
 
+### Fixing them with an agent
+
+Paste this prompt into Claude Code, or another coding agent, in the project:
+
+```text
+Fix every PHPStan error with the identifier craftcms.twigNullCoalesceQuery in
+the Twig templates. Each one is an element query on the left side of ?? that
+runs twice, because Twig evaluates the left side of ?? once for the null check
+and again for its value.
+
+1. Run: vendor/bin/phpstan analyse --error-format=json --no-progress
+   and take the errors whose identifier is craftcms.twigNullCoalesceQuery.
+   Each has the file, the line, and a tip with the rewrite for that line.
+2. Apply the tip: set the query result to a variable first, then use the
+   variable with ??. Drop a "?? null" after one()/nth() or a "?? []" after
+   all(), since those already return null or an empty array.
+3. Keep what the template renders the same:
+   - Keep the fallback where the left side may be undefined, such as a
+     variable that is not always passed in, or a field that is not in every
+     field layout.
+   - Pick a variable name that is not already used in that template, and do
+     not overwrite a variable that is read again later.
+   - Where one line has several ?? with queries, give each query its own
+     {% set %}.
+4. Run PHPStan again and repeat until no craftcms.twigNullCoalesceQuery
+   errors remain. Do not add these errors to an ignore list or the baseline.
+5. List the changed lines per template, with a note on any you were unsure
+   about.
+```
+
 ## Credits
 
 - [studio-stomp/phpstan-craftcms](https://github.com/studio-stomp/phpstan-craftcms)
