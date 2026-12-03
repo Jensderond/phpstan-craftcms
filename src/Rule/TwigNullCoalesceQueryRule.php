@@ -117,7 +117,7 @@ final class TwigNullCoalesceQueryRule implements Rule
             $builder = RuleErrorBuilder::message(sprintf(
                 'Element query "%s" runs twice: Twig evaluates the left side of ?? twice. Fix: %s Instructions: %s',
                 $left,
-                $this->suggestFix($tokens, $start, $index, $end, $method, $left, $right),
+                $this->suggestFix($tokens, $start, $index, $end, $method, $left, $right).$this->chainNote($tokens, $index, $end),
                 self::DOCS_URL,
             ))
                 ->file($filePath)
@@ -129,6 +129,22 @@ final class TwigNullCoalesceQueryRule implements Rule
         }
 
         return $errors;
+    }
+
+    /**
+     * For `a.one() ?? b.one() ?? c`: the later `??` has an error of its own.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function chainNote(array $tokens, int $operator, int $end): string
+    {
+        for ($i = $operator + 1; $i < $end; $i++) {
+            if ($tokens[$i]->test(Token::OPERATOR_TYPE, '??') && $this->findQueryMethod($tokens, $operator + 1, $i) !== null) {
+                return ' The query on the right of ?? is reported separately: apply this fix first, then run PHPStan again and fix that one in the rewritten line.';
+            }
+        }
+
+        return '';
     }
 
     /**
