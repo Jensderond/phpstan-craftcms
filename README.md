@@ -9,7 +9,7 @@ Extension for PHPStan for better support for Craft CMS. The following features a
 - Dependency injection container support for `Craft::$container->get()`
 - Recognises custom field handles as properties on `Element` and `ElementQuery`, including handle overrides from entry-type field layouts (read from your project config)
 - Validates the `action` value of Twig `actionInput()` calls against discovered controller routes (including shorthand routes for controller default actions)
-- Reports element queries on the left side of `??` in Twig templates, such as `block.image.one() ?? null`, which run their query twice
+- Reports element queries on the left side of `??` in Twig templates, such as `block.image.one() ?? null`, which run their query more than once
 
 ## Install
 
@@ -54,12 +54,12 @@ parameters:
 
 Twig compiles `a ?? b` to `(a is defined and a is not null) ? a : b` unless `a`
 is a plain variable, so an element query on the left of `??`, such as
-`block.image.one() ?? null`, runs twice. The rule reports these with the
+`block.image.one() ?? null`, runs more than once. The rule reports these with the
 identifier `craftcms.twigNullCoalesceQuery`, and every message ends with the
 exact rewrite for that line and a link to the instructions for coding agents:
 
 ```text
-templates/_blocks/logo-slider.twig:30:Element query "item.partner.one().image.one()" runs twice: Twig evaluates the left side of ?? twice. Fix: add "{% set partner = item.type.handle == 'partner' ? item.partner.one() : null %}" right before the "{% set %}" tag that starts on line 30, and replace "item.partner.one().image.one() ?? null" with "partner ? partner.image.one() : null". The ?? also covers item.partner.one() returning null, so keep that check. The "item.type.handle == 'partner' ?" guard keeps the query from running when it did not before. Instructions: https://github.com/jensderond/phpstan-craftcms/blob/master/docs/rules/twig-null-coalesce-query.md
+templates/_blocks/logo-slider.twig:30:Element query "item.partner.one().image.one()" runs more than once: Twig evaluates the left side of ?? for its checks and again for its value. Fix: add "{% set partner = item.type.handle == 'partner' ? item.partner.one() : null %}" right before the "{% set %}" tag that starts on line 30, and replace "item.partner.one().image.one() ?? null" with "partner ? partner.image.one() : null". The ?? also covers item.partner.one() returning null, so keep that check. The "item.type.handle == 'partner' ?" guard keeps the query from running when it did not before. Instructions: https://github.com/jensderond/phpstan-craftcms/blob/master/docs/rules/twig-null-coalesce-query.md
 ```
 
 See [docs/rules/twig-null-coalesce-query.md](docs/rules/twig-null-coalesce-query.md)
