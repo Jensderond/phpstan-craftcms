@@ -87,7 +87,7 @@ foreach ((function () {
     return [
         'elvis as ternary condition' => ['tpl' => "{{ flag ?: x ? entry.image.one().url ?? 'd' : 'n' }}", 'expect' => 'fix', 'contexts' => $ctx2],
         'craft guest avatar' => ['tpl' => "{% set avatar = craft.app.user.identity.avatar.one() ?? null %}{{ avatar.url ?? 'guest' }}", 'expect' => 'fix', 'contexts' => $ctx2],
-        'craft two queries' => ['tpl' => "{{ craft.entries.section('home').one().hero.one().url ?? 'none' }}", 'expect' => 'fix', 'contexts' => $ctx2],
+        'craft two queries' => ['tpl' => "{{ craft.entries.section('home').one().hero.one().url ?? 'none' }}", 'expect' => 'byhand', 'contains' => ['would run again for each check'], 'contexts' => $ctx2],
     ];
 })() as $k => $v) {
     $r3['r3 '.$k] = $v;
@@ -242,7 +242,8 @@ foreach ((function () {
         ],
         'L craft chain two queries' => [
             'tpl' => "{{ craft.entries.section('home').one().hero.one().url ?? 'none' }}",
-            'expect' => 'fix',
+            'expect' => 'byhand',
+            'contains' => ['would run again for each check'],
             'contexts' => [
                 fn () => ['craft' => new Craft(['entries' => new Q(null)])],
                 fn () => ['craft' => new Craft(['entries' => new Q(y(['hero' => q(y(['url' => 'H']))]))])],
@@ -251,7 +252,8 @@ foreach ((function () {
         ],
         'L2 craft chain null' => [
             'tpl' => "{% set img = craft.app.entries.getEntryById(5).image.one() ?? null %}{{ img.url ?? 'none' }}",
-            'expect' => 'fix',
+            'expect' => 'byhand',
+            'contains' => ['would run again for each check'],
             'contexts' => [
                 fn () => ['craft' => new Craft(['app' => e(['entries' => e(['getEntryById' => null])])])],
                 fn () => ['craft' => new Craft(['app' => e(['entries' => e(['getEntryById' => y(['image' => q(y(['url' => 'I']))])])])])],
@@ -259,7 +261,8 @@ foreach ((function () {
         ],
         'L3 craft chain attr after' => [
             'tpl' => "{{ craft.entries.section('home').one().hero.one() ?? 'none' }}",
-            'expect' => 'fix',
+            'expect' => 'byhand',
+            'contains' => ['would run again for each check'],
             'contexts' => [
                 fn () => ['craft' => new Craft(['entries' => new Q(null)])],
                 fn () => ['craft' => new Craft(['entries' => new Q(y(['hero' => q(y(['title' => 'H']))]))])],
@@ -293,6 +296,8 @@ foreach (['xor condition', 'elvis spaced, receiver null', 'elvis as ternary cond
 foreach (['b52', 'b70', 'b71'] as $k) {
     $r3['r3 '.$k]['expect'] = 'byhand';
 }
+// Review 5: a call before the query, such as eagerly(), would run again in the check.
+$r3['r3 b69']['expect'] = 'byhand';
 // ?. needs Twig 3.21. With "entry" undefined, Twig 3.31 throws with
 // strict_variables for "entry?.image.x ?? 'd'" and the fix renders "d" (as in round 2).
 $r3['r3 b01']['twig'] = '3.21';

@@ -92,7 +92,7 @@ return [
     'null safe' => ['twig' => '3.21', 'tpl' => "{{ entry.image.one()?.url ?? 'n' }}", 'expect' => 'fix', 'contexts' => [fn () => ['entry' => e(['image' => q(null)])], fn () => ['entry' => e(['image' => q(e(['url' => 'U']))])]]],
     'spread' => ['tpl' => "{{ foo(...[entry.image.one().url ?? 'n']) }}", 'expect' => 'fix', 'contexts' => [fn () => ['entry' => e(['image' => q(null)])]]],
 
-    'site testimonials' => ['tpl' => "{% set caseOrPartner = testimonial.caseOrPartner.eagerly().one %}\n{% set image = testimonial.image.eagerly().one ?? caseOrPartner.backgroundImage.eagerly().one ?? null %}[{{ image }}]", 'expect' => 'fix', 'contexts' => $ctx],
+    'site testimonials' => ['tpl' => "{% set caseOrPartner = testimonial.caseOrPartner.eagerly().one %}\n{% set image = testimonial.image.eagerly().one ?? caseOrPartner.backgroundImage.eagerly().one ?? null %}[{{ image }}]", 'expect' => 'byhand', 'contains' => ['would run again for each check'], 'contexts' => $ctx],
 
     // Round 2, own cases
     'r2 guard: every way the chain before the query can fail' => ['tpl' => "{{ entry.author.photo.one().url ?? 'none' }}", 'expect' => 'fix', 'contexts' => [
@@ -108,11 +108,11 @@ return [
         'contexts' => [fn () => [], fn () => ['block' => null], fn () => ['block' => e([])], fn () => ['block' => e(['image' => q('I')])], fn () => ['block' => e(['image' => q(null)])]]],
     'r2 guard: ?? [] after all()' => ['tpl' => '{{ (block.items.all() ?? [])|length }}', 'expect' => 'fix', 'contains' => ['((block.items ?? null) ? block.items.all() : [])'],
         'contexts' => [fn () => [], fn () => ['block' => e([])], fn () => ['block' => e(['items' => q([1, 2])])]]],
-    'r2 guard: eagerly() in the receiver' => ['tpl' => "{% set image = block.image.eagerly().one ?? null %}{{ image ?? 'none' }}", 'expect' => 'fix',
+    'r2 guard: eagerly() in the receiver' => ['tpl' => "{% set image = block.image.eagerly().one ?? null %}{{ image ?? 'none' }}", 'expect' => 'byhand', 'contains' => ['would run again for each check'],
         'contexts' => [fn () => [], fn () => ['block' => e([])], fn () => ['block' => e(['image' => q('I')])]]],
-    'r2 craft root needs no check' => ['tpl' => "{% set l = craft.entries.section('x').one() ?? null %}{{ l ?? 'none' }}", 'expect' => 'fix',
-        // Round 3: only `craft` and `craft.<service>` count as never null.
-        'fixed' => "{% set l = (craft.entries.section('x') ?? null) ? craft.entries.section('x').one() : null %}{{ l ?? 'none' }}",
+    'r2 craft root needs no check' => ['tpl' => "{% set l = craft.entries.section('x').one() ?? null %}{{ l ?? 'none' }}", 'expect' => 'byhand',
+        // Review 5: the check would run section('x') again.
+        'contains' => ['would run again for each check'],
         'contexts' => [fn () => ['craft' => e(['entries' => q('L')])], fn () => ['craft' => e(['entries' => q(null)])]]],
     'r2 chained ?? null in set' => ['tpl' => "{% set img = a.b.one().c.one() ?? null %}{{ img ?? 'n' }}", 'expect' => 'fix', 'contexts' => [
         fn () => [], fn () => ['a' => e([])], fn () => ['a' => e(['b' => q(null)])], fn () => ['a' => e(['b' => q(e([]))])], fn () => ['a' => e(['b' => q(e(['c' => q('C')]))])],

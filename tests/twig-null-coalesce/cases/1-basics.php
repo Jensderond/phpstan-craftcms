@@ -147,8 +147,9 @@ return [
     ],
     'f7 craft.entries is not a name' => [
         'tpl' => "{{ craft.entries.section('news').one().title ?? '' }}",
-        'expect' => 'fix',
-        'contains' => ["{% set queriedResult = (craft.entries.section('news') ?? null) ? craft.entries.section('news').one() : null %}"],
+        // Review 5: the check would run section('news') again.
+        'expect' => 'byhand',
+        'contains' => ['"craft.entries.section(\'news\')" before the query', 'would run again for each check'],
         'contexts' => [fn () => ['craft' => e(['entries' => q(e(['title' => 'N']))])], fn () => ['craft' => e(['entries' => q(null)])]],
     ],
     'f7 category field' => [
@@ -309,11 +310,12 @@ return [
 
     // Earlier cases (scratchpad/tpl/cases.twig and cond.twig)
     'cases redundant one' => ['tpl' => "{% set beforeImage = block.beforeImage.one() ?? null %}{{ beforeImage ?? 'none' }}", 'expect' => 'fix', 'contexts' => [fn () => ['block' => e(['beforeImage' => q(null)])], fn () => ['block' => e(['beforeImage' => q('B')])]]],
-    'cases craft all with' => ['tpl' => "{% set x = craft.entries.section('packages').with(['a']).all() ?? [] %}{{ x|length }}", 'expect' => 'fix', 'contexts' => [fn () => ['craft' => e(['entries' => e(['section' => e(['with' => q([1])])])])]]],
+    'cases craft all with' => ['tpl' => "{% set x = craft.entries.section('packages').with(['a']).all() ?? [] %}{{ x|length }}", 'expect' => 'byhand', 'contains' => ['would run again for each check'], 'contexts' => [fn () => ['craft' => e(['entries' => e(['section' => e(['with' => q([1])])])])]]],
     'cases ternary redundant' => ['tpl' => "{% set t = block.fieldLayout ? (block.hubspotTeamMember.one() ?? null) : null %}{{ t ?? 'none' }}", 'expect' => 'fix', 'contexts' => [fn () => ['block' => e(['fieldLayout' => true, 'hubspotTeamMember' => q('T')])], fn () => ['block' => e(['fieldLayout' => false, 'hubspotTeamMember' => q('T')])]]],
     'cases else chain' => [
         'tpl' => "{% set b = block.useCustomImage ? null : (teamMember.bannerImageLarge.eagerly().one() ?? teamMember.bannerImageMedium.eagerly().one() ?? alt ?? null) %}{{ b ?? 'none' }}",
-        'expect' => 'fix',
+        'expect' => 'byhand',
+        'contains' => ['would run again for each check'],
         'contexts' => [
             fn () => ['alt' => 'ALT', 'block' => e(['useCustomImage' => true]), 'teamMember' => e(['bannerImageLarge' => q('L'), 'bannerImageMedium' => q('M')])],
             fn () => ['alt' => 'ALT', 'block' => e(['useCustomImage' => false]), 'teamMember' => e(['bannerImageLarge' => q('L'), 'bannerImageMedium' => q('M')])],
@@ -323,7 +325,7 @@ return [
     ],
     'cases group first' => ['tpl' => "{{ (entry.things.all()|first).title ?? 'x' }}", 'expect' => 'fix', 'contexts' => [fn () => ['entry' => e(['things' => q([])])], fn () => ['entry' => e(['things' => q([e(['title' => 'T'])])])]]],
     'cases fine' => ['tpl' => '{% set ok = block.subtitle ?? null %}{% set ok2 = photo ?? fallback.one() %}{% set ok3 = block.videoSrc.value ?? null %}{% if (entry.items) ?? false %}{% endif %}', 'expect' => 'none'],
-    'cases whitespace control set' => ['tpl' => "a\n  {%- set label = craft.entries.section(\"labels\").one()??   null -%}\n  {{ label ?? 'none' }}", 'expect' => 'fix', 'contexts' => [fn () => ['craft' => e(['entries' => q('L')])]]],
+    'cases whitespace control set' => ['tpl' => "a\n  {%- set label = craft.entries.section(\"labels\").one()??   null -%}\n  {{ label ?? 'none' }}", 'expect' => 'byhand', 'contains' => ['would run again for each check'], 'contexts' => [fn () => ['craft' => e(['entries' => q('L')])]]],
     'cases include hash' => [
         'tpl' => "{% include 'p' with { image: block.image.one() ?? default, other: 1 } %}",
         'templates' => ['p' => '{{ image.url ?? image }}'],

@@ -91,15 +91,18 @@ If you are an agent that got this error, for example from a pre-commit check:
 5. Keep what the template renders, and which queries run, the same:
    - Keep the `(… ?? null) ?` checks: they keep the protection `??` gave
      against `null`, undefined and missing values before the query, also with
-     `strict_variables` (devMode). A non-query call before the query, such as
-     `eagerly()`, runs again for the check; it only builds the query.
+     `strict_variables` (devMode). The check repeats the chain before the
+     query, so the rule gives no fix when that chain calls a function, method
+     or filter, such as `eagerly()` or `getEntryById(12)`: the call would run
+     again for each check.
    - When the expression only runs under a condition (`? :`, `and`, `or`,
      the right of another `??`, or an `{% elseif %}` after earlier
      branches), the fix puts all of those conditions in the new `{% set %}`
      (`{% set queriedImage = cond and (…) ? query : null %}`), so the query
      still only runs when it did before. Keep them. The conditions are copied,
      so they run once more in the `{% set %}`: the rule only copies a
-     condition without function, method or filter calls (`show`,
+     condition without function, method or filter calls and without query
+     method names such as `.count` or `.exists` (`show`,
      `item.type.handle == 'partner'`), which gives the same result when it
      runs again.
    - Use the variable names the fix gives. They start with `queried` and are
@@ -111,12 +114,19 @@ If you are an agent that got this error, for example from a pre-commit check:
 6. Some code cannot be rewritten mechanically. Then the message says "rewrite
    this one by hand" and why: a query inside an arrow function (`=>`), in a
    `{% case %}`, in a condition that runs a query itself, calls a function,
-   method or filter (`random()`, `items|length`), or uses `?:` or `xor`,
+   method or filter (`random()`, `items|length`), names a query method
+   (`entry.gallery.count`, `entry.images.exists`), or uses `?:` or `xor`,
+   after a function, method or filter call that the check would repeat
+   (`craft.app.entries.getEntryById(12).image.one()`, `block.image.eagerly().one()`),
    inside a subscript or method argument that the `??` also guards
-   (`labels[entry.type.one().slug] ?? x`), in the arguments or subscript
-   after a `?.` (`category?.getLink(entry.image.one().title ?? 'x')`), after
-   another `??` with `not`, `-` or `+` in between, after parentheses or
-   `attribute()` that the `??` also guards (`(entry.image).one()`), in a tag
+   (`labels[entry.type.one().slug] ?? x`), inside a subscript key that needs
+   a new variable (`labels[entry.image.one().id ?? 0]`), in the arguments or
+   subscript after a `?.` (`category?.getLink(entry.image.one().title ?? 'x')`),
+   in an `{% include %}` or `{% embed %}` with `ignore missing` that needs a
+   new variable, after another `??` with `not`, `-` or `+` in between, after
+   parentheses or `attribute()` that the `??` also guards
+   (`(entry.image).one()`), after a second `in` in a `{% for %}` or a second
+   `=` in a tag (`{% for i in k in ks ? … %}`, `{% do c ? x = … %}`), in a tag
    that a `{% set %}` cannot go before, in a tag whose syntax the rule does
    not know (such as `{% cache %}` or `{% redirect %}`), or code the rule
    cannot quote exactly, such as a template that is not valid UTF-8. Rewrite

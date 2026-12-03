@@ -304,6 +304,7 @@ final class TwigNullCoalesceFix
         $code = $prefix.$this->quote($segment['from'], $segment['end']);
 
         if ($segment['check'] && $segment['call'] !== null) {
+            $this->checkReceiver($segment['from'], $segment['call']);
             $conditions[] = [sprintf('(%s ?? null)', $prefix.$this->quote($segment['from'], $segment['call'])), false];
             $this->checked = true;
         }
@@ -311,6 +312,26 @@ final class TwigNullCoalesceFix
         $check = $this->joinConditions($conditions);
 
         return $check === null ? $code : sprintf('%s ? %s : %s', $check, $code, $else);
+    }
+
+    /**
+     * The receiver between $from and $to is copied into the `(receiver ?? null) ?`
+     * check, so it runs once more there and once in each check of ??. That is
+     * only the same when it calls no function, method or filter, such as
+     * `craft.app.entries.getEntryById(12)`, which looks up the entry each time.
+     */
+    private function checkReceiver(int $from, int $to): void
+    {
+        $t = $this->tokens;
+
+        for ($i = $from; $i < $to; $i++) {
+            if (
+                $t->is($i, Token::PUNCTUATION_TYPE, '|')
+                || ($i > $from && $t->is($i, Token::PUNCTUATION_TYPE, '(') && ($t->is($i - 1, Token::NAME_TYPE) || $t->isCloser($i - 1)))
+            ) {
+                throw $this->byHand(sprintf('the fix would copy "%s" before the query into a "(… ?? null) ?" check, and the function, method or filter call there would run again for each check. Set the result of that call in a variable before the tag, under the same conditions, use that variable before the query, and run PHPStan again for a fix.', $this->quote($from, $to)));
+            }
+        }
     }
 
     private function checkNote(): string
@@ -385,6 +406,14 @@ final class TwigNullCoalesceFix
 
         if (in_array($name, self::NO_SET_BEFORE, true)) {
             throw $this->byHand(sprintf('a {%% set %%} cannot go right before the "{%% %s %%}" tag it is in.', $name));
+        }
+
+        if (in_array($name, ['include', 'embed'], true)) {
+            for ($i = $tagStart + 2; $i < $t->tagEnd($tagStart) - 1; $i++) {
+                if ($t->is($i, Token::NAME_TYPE, 'ignore') && $t->is($i + 1, Token::NAME_TYPE, 'missing')) {
+                    throw $this->byHand(sprintf('it is in an "{%% %s %%}" with "ignore missing", which only evaluates the rest of the tag when the template exists, so a {%% set %%} before the tag would run the query when it did not before.', $name));
+                }
+            }
         }
 
         if (! in_array($name, self::KNOWN_TAGS, true)) {
@@ -464,6 +493,7 @@ final class TwigNullCoalesceFix
             // Leaving the group the expression is in
             if ($t->isOpener($i)) {
                 $this->checkNullSafe($i);
+                $this->checkSubscript($i, $floor);
                 $unary = false;
 
                 continue;
@@ -486,6 +516,7 @@ final class TwigNullCoalesceFix
                 }
 
                 $this->checkNullSafe($opener);
+                $this->checkSubscript($opener, $floor);
                 $unary = false;
                 $i = $opener;
 
@@ -578,13 +609,19 @@ final class TwigNullCoalesceFix
     /**
      * A condition is copied into the `{% set %}`, so it runs once more there.
      * That is only the same when it has no function, method or filter call,
-     * such as `random()` or `craft.app.session.getFlash()`.
+     * such as `random()` or `craft.app.session.getFlash()`, and no query
+     * method name, such as `entry.gallery.count`, which runs a query without
+     * parentheses too.
      */
     private function checkCopyable(int $from, int $to, string $condition, string $when): void
     {
         $t = $this->tokens;
 
         for ($i = $from; $i < $to; $i++) {
+            if ($t->isQueryName($i)) {
+                throw $this->byHand(sprintf('it only runs when "%s" is %s, and "%s" there may run a query itself, so a {%% set %%} guarded by that condition would run it again.', $condition, $when, $this->quote($i, $i + 2)));
+            }
+
             if (
                 $t->is($i, Token::PUNCTUATION_TYPE, '|')
                 || ($i > $from && $t->is($i, Token::PUNCTUATION_TYPE, '(') && ($t->is($i - 1, Token::NAME_TYPE) || $t->isCloser($i - 1)))
@@ -609,6 +646,25 @@ final class TwigNullCoalesceFix
             } elseif ($t->is($i, Token::PUNCTUATION_TYPE, '?.')) {
                 throw $this->byHand(sprintf('it is in the arguments or subscript after "%s", which Twig skips when the receiver of ?. is null, so a {%% set %%} before the tag would run the query when it did not before.', $this->quote($t->leftOperandStart($opener), $opener)));
             }
+        }
+    }
+
+    /**
+     * When the group that opens at $opener is a subscript, such as
+     * `labels[…]`: Twig skips it when, with strict_variables off, the value
+     * before it is null, empty or not an array, so a {% set %} before the tag
+     * would run the query when it did not before.
+     */
+    private function checkSubscript(int $opener, int $floor): void
+    {
+        $t = $this->tokens;
+
+        if (
+            $opener > $floor
+            && $t->is($opener, Token::PUNCTUATION_TYPE, '[')
+            && ($t->is($opener - 1, Token::NAME_TYPE) || $t->is($opener - 1, Token::STRING_TYPE) || $t->is($opener - 1, Token::NUMBER_TYPE) || $t->is($opener - 1, Token::INTERPOLATION_END_TYPE) || $t->isCloser($opener - 1))
+        ) {
+            throw $this->byHand(sprintf('it is in the subscript of "%s[…]", which Twig skips when, with strict_variables off, the value before it is null, empty or not an array, so a {%% set %%} before the tag would run the query when it did not before.', $this->quote($t->leftOperandStart($opener), $opener)));
         }
     }
 
@@ -692,16 +748,41 @@ final class TwigNullCoalesceFix
         }
 
         $floor = $tagStart + 2;
+        $loop = in_array($name, ['for', 'nav'], true);
+        // Whether the tag's own `=` (`set a, b =`) or `in` (`for k, v in`) is
+        // passed, and whether only names and commas came before.
+        $assigned = false;
+        $targets = true;
 
         for ($i = $floor; $i < $position; $i++) {
+            $own = false;
+
             if ($t->isOpener($i)) {
                 $i = ($t->groupEnd($i) ?? $position) - 1;
-            } elseif (
-                $t->is($i, Token::OPERATOR_TYPE, '=')
-                || (in_array($name, ['for', 'nav'], true) && $t->is($i, Token::OPERATOR_TYPE, 'in'))
-                || (in_array($name, ['include', 'embed'], true) && $t->is($i, Token::NAME_TYPE, 'with') && $t->isVariable($i))
-            ) {
+                $targets = false;
+
+                continue;
+            }
+
+            if ($t->is($i, Token::OPERATOR_TYPE, '=') || ($loop && $t->is($i, Token::OPERATOR_TYPE, 'in'))) {
+                // `{% for i in k in ks ? … %}` or `{% do c ? x = … %}`: only the
+                // first is the tag's own; after another, the expression starts
+                // earlier than the rule can tell.
+                if ($assigned || ! $targets) {
+                    throw $this->byHand(sprintf('the "{%% %s %%}" tag has another "%s" before this expression, so the rule cannot tell where the expression starts and under which conditions it runs.', $name, $t->at($i)->getValue()));
+                }
+
+                $assigned = true;
+                $own = true;
+            } elseif (in_array($name, ['include', 'embed'], true) && $t->is($i, Token::NAME_TYPE, 'with') && $t->isVariable($i)) {
+                $own = true;
+            } elseif (! $t->is($i, Token::NAME_TYPE) && ! $t->is($i, Token::PUNCTUATION_TYPE, ',')) {
+                $targets = false;
+            }
+
+            if ($own) {
                 $floor = $i + 1;
+                $targets = false;
             }
         }
 

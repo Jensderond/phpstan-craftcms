@@ -42,6 +42,13 @@ final class Q
         return is_array($this->ret) ? count($this->ret) : ($this->ret === null ? 0 : 1);
     }
 
+    public function exists()
+    {
+        $this->n++;
+
+        return $this->ret !== null && $this->ret !== [];
+    }
+
     public function eagerly()
     {
         return $this;
@@ -114,7 +121,7 @@ class Y
             throw new YUnknownProperty("Getting unknown property: $n");
         }
 
-return $this->p[$n];
+        return $this->p[$n];
     }
 
     public function __call($n, $args)

@@ -186,6 +186,16 @@ final class TwigTokens
     }
 
     /**
+     * Whether $i is the `.` before the name of a query method, with or without
+     * parentheses, such as `.count` or `.exists`: that may run a query even
+     * where isQueryCall() does not report it.
+     */
+    public function isQueryName(int $i): bool
+    {
+        return $this->isDot($i) && $this->is($i + 1, Token::NAME_TYPE, [...self::QUERY_PROPERTIES, ...self::QUERY_CALLS]);
+    }
+
+    /**
      * The query method called last between $from and $to, at any depth.
      */
     public function queryMethod(int $from, int $to): ?string
