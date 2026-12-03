@@ -99,24 +99,193 @@ final class TwigNullCoalesceQueryRule implements Rule
                 continue;
             }
 
-            $expression = $this->render(array_slice($tokens, $start, $index - $start));
+            $end = $this->findRightOperandEnd($tokens, $index + 1);
+            $left = $this->render(array_slice($tokens, $start, $index - $start));
+            $right = $this->render(array_slice($tokens, $index + 1, $end - $index - 1));
 
             $builder = RuleErrorBuilder::message(sprintf(
                 'Element query "%s" runs twice: Twig evaluates the left side of ?? once to compare it with null and again for its value.',
-                $expression,
+                $left,
             ))
                 ->file($filePath)
                 ->line($token->getLine())
-                ->identifier('craftcms.twigNullCoalesceQuery');
-
-            $builder = $this->isRedundantFallback($tokens, $index + 1, $method)
-                ? $builder->tip(sprintf('%s() already returns %s, so drop the "?? %s".', $method, $method === 'one' || $method === 'nth' ? 'null when nothing matches' : 'an empty array', $this->render($this->fallbackTokens($tokens, $index + 1))))
-                : $builder->tip('Set the query result to a variable first, and use the variable with ??.');
+                ->identifier('craftcms.twigNullCoalesceQuery')
+                ->tip($this->suggestFix($tokens, $start, $index, $end, $method, $left, $right));
 
             $errors[] = $builder->build();
         }
 
         return $errors;
+    }
+
+    /**
+     * A rewrite that runs the query once.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function suggestFix(array $tokens, int $start, int $operator, int $end, string $method, string $left, string $right): string
+    {
+        $redundant = $this->isRedundantFallback($tokens, $operator + 1, $method);
+        $reason = $redundant
+            ? sprintf('%s() already returns %s, so "?? %s" adds nothing. ', $method, in_array($method, ['one', 'nth'], true) ? 'null when nothing matches' : 'an empty array', $right)
+            : '';
+
+        $variable = $this->setVariable($tokens, $start, $end);
+
+        if ($variable !== null) {
+            return $redundant
+                ? sprintf('%sUse: {%% set %s = %s %%}', $reason, $variable, $left)
+                : sprintf('Run the query once: {%% set %s = %s %%}{%% set %s = %s ?? %s %%}', $variable, $left, $variable, $variable, $right);
+        }
+
+        if ($redundant) {
+            return sprintf('%sUse: %s', $reason, $left);
+        }
+
+        // Split `entry.image.one().url` into the query and what follows it.
+        $queryEnd = $this->findQueryEnd($tokens, $start, $operator);
+        $variable = $this->variableName($tokens, $start, $queryEnd);
+        $query = $this->render(array_slice($tokens, $start, $queryEnd - $start));
+        $rest = $this->render(array_slice($tokens, $queryEnd, $operator - $queryEnd));
+
+        return sprintf('Run the query once: {%% set %s = %s %%} and use %s%s ?? %s', $variable, $query, $variable, $rest, $right);
+    }
+
+    /**
+     * The index just after the last query method call on the left of `??`, when
+     * everything before it is one balanced chain; otherwise the end of the left side.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function findQueryEnd(array $tokens, int $start, int $operator): int
+    {
+        if (! $tokens[$start]->test(Token::NAME_TYPE)) {
+            return $operator;
+        }
+
+        $end = $operator;
+
+        for ($i = $start; $i < $operator - 1; $i++) {
+            if (! $tokens[$i]->test(Token::PUNCTUATION_TYPE, '.') || ! $tokens[$i + 1]->test(Token::NAME_TYPE, self::QUERY_METHODS)) {
+                continue;
+            }
+
+            $end = $i + 2;
+
+            if (isset($tokens[$end]) && $tokens[$end]->test(Token::PUNCTUATION_TYPE, '(')) {
+                $depth = 0;
+
+                for ($j = $end; $j < $operator; $j++) {
+                    if ($tokens[$j]->test(Token::PUNCTUATION_TYPE, ['(', '[', '{'])) {
+                        $depth++;
+                    } elseif ($tokens[$j]->test(Token::PUNCTUATION_TYPE, [')', ']', '}']) && --$depth === 0) {
+                        $end = $j + 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Only split when the query is a whole chain of its own: no brackets left open.
+        $depth = 0;
+
+        for ($i = $start; $i < $end; $i++) {
+            if ($tokens[$i]->test(Token::PUNCTUATION_TYPE, ['(', '[', '{'])) {
+                $depth++;
+            } elseif ($tokens[$i]->test(Token::PUNCTUATION_TYPE, [')', ']', '}'])) {
+                $depth--;
+            }
+        }
+
+        return $depth === 0 ? $end : $operator;
+    }
+
+    /**
+     * The variable name when the whole `??` expression is the value of `{% set name = … %}`.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function setVariable(array $tokens, int $start, int $end): ?string
+    {
+        if (
+            $start >= 4
+            && $tokens[$start - 1]->test(Token::OPERATOR_TYPE, '=')
+            && $tokens[$start - 2]->test(Token::NAME_TYPE)
+            && $tokens[$start - 3]->test(Token::NAME_TYPE, 'set')
+            && $tokens[$start - 4]->test(Token::BLOCK_START_TYPE)
+            && isset($tokens[$end])
+            && $tokens[$end]->test(Token::BLOCK_END_TYPE)
+        ) {
+            return (string) $tokens[$start - 2]->getValue();
+        }
+
+        return null;
+    }
+
+    /**
+     * A variable name for the query result: the last field in the chain, such as
+     * `image` for `block.image.eagerly().one()`.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function variableName(array $tokens, int $start, int $end): string
+    {
+        $name = 'result';
+
+        // A group such as `(entry.things.all()|first).title` has no field to name it after.
+        if (! $tokens[$start]->test(Token::NAME_TYPE)) {
+            return $name;
+        }
+
+        for ($i = $start + 1; $i < $end; $i++) {
+            if (
+                $tokens[$i]->test(Token::NAME_TYPE)
+                && $tokens[$i - 1]->test(Token::PUNCTUATION_TYPE, '.')
+                && ! (isset($tokens[$i + 1]) && $tokens[$i + 1]->test(Token::PUNCTUATION_TYPE, '('))
+                && ! $tokens[$i]->test(Token::NAME_TYPE, self::QUERY_METHODS)
+            ) {
+                $name = (string) $tokens[$i]->getValue();
+            }
+        }
+
+        return $name;
+    }
+
+    /**
+     * The index just after the right side of `??`. `??` binds more tightly than
+     * every other binary operator and is right-associative, so the right side ends
+     * at the first other operator, or where the enclosing expression ends.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function findRightOperandEnd(array $tokens, int $from): int
+    {
+        $depth = 0;
+
+        for ($i = $from; isset($tokens[$i]); $i++) {
+            $token = $tokens[$i];
+
+            if (in_array($token->getType(), [Token::VAR_END_TYPE, Token::BLOCK_END_TYPE, Token::EOF_TYPE], true)) {
+                return $i;
+            }
+
+            if ($token->test(Token::PUNCTUATION_TYPE, ['(', '[', '{'])) {
+                $depth++;
+            } elseif ($token->test(Token::PUNCTUATION_TYPE, [')', ']', '}'])) {
+                if ($depth === 0) {
+                    return $i;
+                }
+                $depth--;
+            } elseif (
+                $depth === 0
+                && $i > $from
+                && ($token->test(Token::PUNCTUATION_TYPE, [',', ':', '?']) || ($token->test(Token::OPERATOR_TYPE) && ! $token->test(Token::OPERATOR_TYPE, '??')))
+            ) {
+                return $i;
+            }
+        }
+
+        return $i;
     }
 
     /**

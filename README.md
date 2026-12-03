@@ -64,7 +64,17 @@ An element query there runs twice:
 The rule reports a `??` whose left side calls `all`, `one`, `nth`, `ids`,
 `count`, `exists`, `collect`, `column`, `scalar`, `sum`, `average`, `min` or
 `max` (with or without parentheses), with the identifier
-`craftcms.twigNullCoalesceQuery`. Set the result to a variable first:
+`craftcms.twigNullCoalesceQuery`. Its tip spells out the rewrite for that
+line, using the variable of a `{% set %}` or one named after the field:
+
+```text
+Element query "block.mobileImage.one()" runs twice: Twig evaluates the left
+side of ?? once to compare it with null and again for its value.
+💡 Run the query once: {% set mobilePhoto = block.mobileImage.one() %}{% set
+mobilePhoto = mobilePhoto ?? backgroundPhoto %}
+```
+
+In general, set the result to a variable first:
 
 ```twig
 {% set image = block.image.one() %}
