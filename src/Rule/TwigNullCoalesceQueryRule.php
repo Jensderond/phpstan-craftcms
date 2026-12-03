@@ -22,12 +22,17 @@ use Twig\Source;
 use Twig\Token;
 
 /**
- * Reports element queries that run more than once because they are on the left side of Twig's `??`.
+ * Reports element queries that run more than once because they are on the left side of Twig's `??` or `?:`.
  *
  * Twig compiles `a ?? b` to `(a is defined and a is not null) ? a : b` unless `a`
  * is a plain variable, so the left side is evaluated for each check and again
  * for the value. With an element query there, such as `block.image.one() ?? null`,
  * that is two or three identical database queries.
+ *
+ * Twig compiles `a ?: b` to `a ? a : b`, so the left side is evaluated again
+ * for the value whenever it is truthy: `block.mobileImage.one() ?: block.image.one()`
+ * runs the first query twice when the block has a mobile image. These errors
+ * have an identifier of their own, so that a project can ignore them separately.
  *
  * @implements Rule<CollectedDataNode>
  */
@@ -37,6 +42,11 @@ final class TwigNullCoalesceQueryRule implements Rule
      * The rule's documentation, with instructions for coding agents.
      */
     private const DOCS_URL = 'https://github.com/jensderond/phpstan-craftcms/blob/master/docs/rules/twig-null-coalesce-query.md';
+
+    /**
+     * The documentation of the `?:` errors, with instructions for coding agents.
+     */
+    private const ELVIS_DOCS_URL = 'https://github.com/jensderond/phpstan-craftcms/blob/master/docs/rules/twig-elvis-query.md';
 
     private ?Lexer $lexer = null;
 
@@ -80,7 +90,8 @@ final class TwigNullCoalesceQueryRule implements Rule
     {
         $contents = file_get_contents($filePath);
 
-        if ($contents === false || ! str_contains($contents, '??')) {
+        // `??`, or `?:`, which can be written `? :`
+        if ($contents === false || preg_match('/\?\?|\?\s*:/', $contents) !== 1) {
             return [];
         }
 
@@ -98,9 +109,25 @@ final class TwigNullCoalesceQueryRule implements Rule
         $errors = [];
         $perTag = array_count_values(array_column($found, 1));
 
-        foreach ($found as [$line, $tag, $query, $suggestion]) {
+        foreach ($found as [$line, $tag, $query, $suggestion, $elvis]) {
             if ($perTag[$tag] > 1) {
                 $suggestion .= sprintf(' This tag has %d of these errors: apply one fix to it, then run PHPStan again for the next, as each fix changes the tag.', $perTag[$tag]);
+            }
+
+            if ($elvis) {
+                $errors[] = RuleErrorBuilder::message(sprintf(
+                    'Element query "%s" runs more than once: Twig evaluates the left side of ?: to test it and, when it is truthy, again for its value. Fix: %s Instructions: %s',
+                    $query,
+                    $suggestion,
+                    self::ELVIS_DOCS_URL,
+                ))
+                    ->file($filePath)
+                    ->line($line)
+                    ->identifier('craftcms.twigElvisQuery')
+                    ->tip('Twig compiles "a ?: b" to "a ? a : b", so a query on the left runs again whenever its result is truthy. The fix in the message runs it once and keeps the output the same.')
+                    ->build();
+
+                continue;
             }
 
             $errors[] = RuleErrorBuilder::message(sprintf(
@@ -120,7 +147,7 @@ final class TwigNullCoalesceQueryRule implements Rule
     }
 
     /**
-     * @return list<array{int, int, string, string}> The line, the tag start, the query and the fix of each error
+     * @return list<array{int, int, string, string, bool}> The line, the tag start, the query and the fix of each error, and whether it is for `?:`
      */
     private function find(string $contents, string $filePath): array
     {
@@ -129,14 +156,18 @@ final class TwigNullCoalesceQueryRule implements Rule
         $found = [];
 
         foreach ($tokens->tokens as $index => $token) {
-            if (! $tokens->is($index, Token::OPERATOR_TYPE, '??')) {
+            if ($tokens->is($index, Token::OPERATOR_TYPE, '??')) {
+                $described = $fix->describe($index);
+                $elvis = false;
+            } elseif ($tokens->isElvis($index)) {
+                $described = $fix->describeElvis($index);
+                $elvis = true;
+            } else {
                 continue;
             }
 
-            $described = $fix->describe($index);
-
             if ($described !== null) {
-                $found[] = [$token->getLine(), $tokens->tagStart($index), ...$described];
+                $found[] = [$token->getLine(), $tokens->tagStart($index), ...$described, $elvis];
             }
         }
 

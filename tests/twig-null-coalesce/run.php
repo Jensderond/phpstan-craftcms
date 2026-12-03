@@ -71,13 +71,13 @@ $failures = 0;
 $count = 0;
 $skipped = 0;
 
-/** @return list<array{int, string}> The line and message of each error */
+/** @return list<array{int, string, string}> The line, message and identifier of each error */
 function messages(TwigNullCoalesceQueryRule $rule, string $tmp, string $tpl): array
 {
     file_put_contents($tmp, $tpl);
     $out = [];
     foreach ($rule->scanTwigFile($tmp) as $error) {
-        $out[] = [$error->getLine(), $error->getMessage()];
+        $out[] = [$error->getLine(), $error->getMessage(), $error->getIdentifier()];
     }
 
     return $out;
@@ -319,6 +319,9 @@ foreach ($cases as $name => $case) {
         if (! str_contains(implode("\n", array_column($errors, 1)), $needle)) {
             $problems[] = 'messages lack: '.$needle;
         }
+    }
+    if (isset($case['identifiers']) && array_values(array_unique(array_column($errors, 2))) !== $case['identifiers']) {
+        $problems[] = 'identifiers: '.implode(', ', array_unique(array_column($errors, 2)));
     }
     foreach ($case['lacks'] ?? [] as $needle) {
         if (str_contains(implode("\n", array_column($errors, 1)), $needle)) {
