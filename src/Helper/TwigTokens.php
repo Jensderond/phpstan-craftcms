@@ -436,6 +436,105 @@ final class TwigTokens
     }
 
     /**
+     * Whether $i is the Elvis operator `?:`: one operator token on Twig 3.21
+     * and later (also when written `? :`), a `?` and a `:` before that.
+     */
+    public function isElvis(int $i): bool
+    {
+        return $this->is($i, Token::OPERATOR_TYPE, ['?:', '? :'])
+            || ($this->is($i, Token::PUNCTUATION_TYPE, '?') && $this->is($i + 1, Token::PUNCTUATION_TYPE, ':'));
+    }
+
+    /**
+     * The index just after the Elvis operator at $i.
+     */
+    public function afterElvis(int $i): int
+    {
+        return $this->is($i, Token::OPERATOR_TYPE) ? $i + 1 : $i + 2;
+    }
+
+    /**
+     * The `?:` that ends right before $i, or null.
+     */
+    public function elvisBefore(int $i): ?int
+    {
+        if ($this->is($i - 1, Token::OPERATOR_TYPE, ['?:', '? :'])) {
+            return $i - 1;
+        }
+
+        return $this->isElvis($i - 2) && $this->is($i - 2, Token::PUNCTUATION_TYPE) ? $i - 2 : null;
+    }
+
+    /**
+     * Walks back from `?:` over the expression on its left. `?:` binds less
+     * tightly than every operator but the ternary `? :` and `=`, and is
+     * right-associative, so the left side goes back to the start of the
+     * expression ($floor), the enclosing group, an argument or hash entry, a
+     * ternary `?` or `:`, an arrow function, or another `?:`.
+     */
+    public function elvisLeftOperandStart(int $operator, int $floor): int
+    {
+        for ($i = $operator - 1; $i >= $floor; $i--) {
+            if ($this->isCloser($i)) {
+                $open = $this->groupStart($i);
+
+                if ($open === null) {
+                    return $i + 1;
+                }
+
+                $i = $open;
+
+                continue;
+            }
+
+            if (
+                $this->isOpener($i)
+                || $this->isTagStart($i)
+                || $this->is($i, Token::PUNCTUATION_TYPE, [',', '?', ':'])
+                || $this->is($i, Token::ARROW_TYPE)
+                || $this->is($i, Token::OPERATOR_TYPE, ['?:', '? :', '='])
+            ) {
+                return $i + 1;
+            }
+        }
+
+        return $floor;
+    }
+
+    /**
+     * Whether the code between $from and $to is a chain of `?:` and the
+     * operators that bind more tightly: no ternary, argument or hash entry
+     * separator, arrow function or assignment outside brackets.
+     */
+    public function isElvisChain(int $from, int $to): bool
+    {
+        for ($i = $from; $i < $to; $i++) {
+            if ($this->isOpener($i)) {
+                $end = $this->groupEnd($i);
+
+                if ($end === null) {
+                    return false;
+                }
+
+                $i = $end - 1;
+
+                continue;
+            }
+
+            if (
+                $this->isCloser($i)
+                || $this->is($i, Token::PUNCTUATION_TYPE, [',', '?', ':'])
+                || $this->is($i, Token::ARROW_TYPE)
+                || $this->is($i, Token::OPERATOR_TYPE, '=')
+            ) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * The index just after the right side of `??`. `??` binds more tightly than
      * every other binary operator and is right-associative, so the right side ends
      * at the first other operator, or where the enclosing expression ends.

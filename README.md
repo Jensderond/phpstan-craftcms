@@ -10,6 +10,7 @@ Extension for PHPStan for better support for Craft CMS. The following features a
 - Recognises custom field handles as properties on `Element` and `ElementQuery`, including handle overrides from entry-type field layouts (read from your project config)
 - Validates the `action` value of Twig `actionInput()` calls against discovered controller routes (including shorthand routes for controller default actions)
 - Reports element queries on the left side of `??` in Twig templates, such as `block.image.one() ?? null`, which run their query more than once
+- Reports element queries on the left side of `?:` in Twig templates, such as `block.mobileImage.one() ?: block.image.one()`, which run their query twice when it finds something
 
 ## Install
 
@@ -49,7 +50,7 @@ parameters:
 
 - `yii2.config_path` — path to your Yii/Craft application config used to build the service and route maps.
 - `craftcms.projectConfigPath` — path to the Craft project config directory; used to collect custom field handles and entry-type handle overrides.
-- `craftActionInput.templatePaths` — directories scanned for Twig templates, both for `actionInput()` calls and for element queries before `??`.
+- `craftActionInput.templatePaths` — directories scanned for Twig templates, both for `actionInput()` calls and for element queries before `??` and `?:`.
 - `craftActionInput.handleMap` — optional map of additional handle aliases used when resolving `actionInput()` values to controllers.
 
 ## Element queries before `??` in Twig
@@ -67,6 +68,28 @@ templates/_blocks/logo-slider.twig:30:Element query "item.partner.one().image.on
 See [docs/rules/twig-null-coalesce-query.md](docs/rules/twig-null-coalesce-query.md)
 for the details and the agent instructions.
 
+## Element queries before `?:` in Twig
+
+Twig compiles `a ?: b` to `a ? a : b`, so an element query on the left of `?:`
+runs a second time for the value whenever it finds something:
+
+```twig
+{# The mobileImage query runs twice when a mobile image is set #}
+{% set image = review.mobileImage.eagerly().one() ?: review.image.one() %}
+```
+
+The rule reports these with their own identifier, `craftcms.twigElvisQuery`,
+so a project can ignore them separately from the `??` errors. It uses the same
+check for what runs a query as the `??` errors, and the message ends with the
+exact rewrite:
+
+```text
+templates/_blocks/employee-reviews-slider.twig:72:Element query "item.mobileImage.eagerly().one()" runs more than once: Twig evaluates the left side of ?: to test it and, when it is truthy, again for its value. Fix: replace "{% set mobileImage = item.mobileImage.eagerly().one() ?: image %}" with "{% set mobileImage = item.mobileImage.eagerly().one() %}{% set mobileImage = mobileImage ?: image %}". Instructions: https://github.com/jensderond/phpstan-craftcms/blob/master/docs/rules/twig-elvis-query.md
+```
+
+See [docs/rules/twig-elvis-query.md](docs/rules/twig-elvis-query.md) for the
+details and the agent instructions.
+
 ## Development
 
 ``` bash
@@ -74,7 +97,7 @@ $ composer install
 $ composer test
 ```
 
-`composer test` runs the regression suite of the Twig `??` rule in
+`composer test` runs the regression suite of the Twig `??` and `?:` errors in
 `tests/twig-null-coalesce`: it applies each fix literally, renders the template
 before and after with `strict_variables` off and on, and checks that the output
 is the same and that no query runs more often than before. To run it against

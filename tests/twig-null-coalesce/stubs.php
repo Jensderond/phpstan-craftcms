@@ -28,6 +28,20 @@ final class Q
         return $this->ret ?? [];
     }
 
+    public function ids()
+    {
+        $this->n++;
+
+        return array_keys($this->ret ?? []);
+    }
+
+    public function collect()
+    {
+        $this->n++;
+
+        return $this->ret ?? [];
+    }
+
     public function nth($i)
     {
         $this->n++;

@@ -54,6 +54,11 @@ final class TwigNullCoalesceFix
     private bool $checked = false;
 
     /**
+     * The operator of the current error, `??` or `?:`, for the messages.
+     */
+    private string $operator = '??';
+
+    /**
      * Variable names used in the template or given to an earlier fix, so that
      * the fixes from one run never pick the same name.
      *
@@ -80,15 +85,11 @@ final class TwigNullCoalesceFix
             return null;
         }
 
+        $this->operator = '??';
         $this->collapsed = false;
         $this->checked = false;
         $end = $t->rightOperandEnd($operator + 1);
-        $label = $t->oneLine($start, $operator) ?? $t->rebuild($start, $operator);
-
-        // PHPStan cannot print a message that is not valid UTF-8, such as a Latin-1 template.
-        if (preg_match('//u', $label) !== 1) {
-            $label = (string) preg_replace('/[\x80-\xff]+/', '?', $label);
-        }
+        $label = $this->label($start, $operator);
 
         try {
             $fix = $this->fix($start, $operator, $end).$this->chainNote($operator, $end);
@@ -101,6 +102,209 @@ final class TwigNullCoalesceFix
         }
 
         return [$label, $fix];
+    }
+
+    /**
+     * For a `?:` at $operator with an element query on its left: the query as
+     * written, and the fix.
+     *
+     * Twig compiles `a ?: b` to `a ? a : b` (3.21 and later through
+     * ElvisBinary, which tests a clone of `a`; earlier versions build a
+     * ConditionalTernary with `a` as both its condition and its value), so
+     * the left side runs again for the value whenever it is truthy.
+     *
+     * @return array{string, string}|null
+     */
+    public function describeElvis(int $operator): ?array
+    {
+        $t = $this->tokens;
+        $tagStart = $t->tagStart($operator);
+
+        try {
+            $floor = $this->floor($tagStart, $operator);
+        } catch (RuntimeException) {
+            $floor = $tagStart + ($t->tagName($tagStart) === null ? 1 : 2);
+        }
+
+        $start = $t->elvisLeftOperandStart($operator, $floor);
+
+        if (! $t->containsQuery($start, $operator)) {
+            return null;
+        }
+
+        $this->operator = '?:';
+        $this->collapsed = false;
+        $this->checked = false;
+        $label = $this->label($start, $operator);
+
+        try {
+            $fix = $this->elvisFix($start, $operator, $tagStart, $floor);
+        } catch (RuntimeException $byHand) {
+            $fix = $byHand->getMessage();
+        }
+
+        if ($this->quotedSeveralLines()) {
+            $fix .= ' The quoted code spans several lines in the template; it is shown here on one line, with each line break and its indentation as a single space.';
+        }
+
+        return [$label, $fix];
+    }
+
+    private function elvisFix(int $start, int $operator, int $tagStart, int $floor): string
+    {
+        $t = $this->tokens;
+        $left = $this->quote($start, $operator);
+        $after = $t->afterElvis($operator);
+
+        // A `??` on the left with a query before it has an error of its own,
+        // and its fix replaces that query with a variable.
+        for ($i = $start; $i < $operator; $i++) {
+            if ($t->is($i, Token::OPERATOR_TYPE, '??') && $t->containsQuery($t->leftOperandStart($i), $i)) {
+                throw new RuntimeException(sprintf('fix the error for "%s ??" on this line first, then run PHPStan again: its fix takes the query out of the left side of this ?:, and if one is left, the rewritten line gets a fix of its own.', $this->quote($t->leftOperandStart($i), $i)));
+            }
+        }
+
+        $redundant = $this->redundantElvis($start, $operator, $after);
+
+        if ($redundant !== null) {
+            [$end, $method, $empty] = $redundant;
+
+            return sprintf(
+                'replace %s with "%s". %s() returns %s when nothing matches and a non-empty result otherwise, so the ?: changes nothing.',
+                $this->replaced($start, $end),
+                $left,
+                $method,
+                $empty,
+            );
+        }
+
+        $tagEnd = $t->tagEnd($tagStart);
+        $setVariable = $this->setVariable($floor, $tagEnd);
+
+        if ($setVariable !== null && $t->isElvisChain($floor, $tagEnd)) {
+            return $this->splitElvisSet($floor, $start, $operator, $tagEnd, $setVariable);
+        }
+
+        [$where, $conditions, $open] = $this->insertion($tagStart);
+
+        // `a ?: b.one() ?: c`: the query only runs when the left side of
+        // each earlier `?:` is empty.
+        $from = $start;
+        $earlier = [];
+
+        while (($previous = $t->elvisBefore($from)) !== null) {
+            $previousStart = $t->elvisLeftOperandStart($previous, $floor);
+            $condition = $this->quote($previousStart, $previous);
+
+            if ($t->containsQuery($previousStart, $previous)) {
+                throw new RuntimeException(sprintf('fix the error for "%s ?:" on this line first, then run PHPStan again: this query only runs when that left side is empty, and the rewritten line gets a fix of its own.', $condition));
+            }
+
+            $this->checkCopyable($previousStart, $previous, $condition, 'false');
+            $earlier[] = [$this->negate($condition), false];
+            $from = $previousStart;
+        }
+
+        $conditions = [...$conditions, ...$this->conditions($from, $tagStart), ...array_reverse($earlier)];
+        $condition = $this->joinConditions($conditions);
+        $name = $this->newName($this->variableName($start, $operator));
+        $value = $condition === null
+            ? $left
+            : sprintf('%s ? %s : null', $condition, $t->chain($start, $operator) === null ? '('.$left.')' : $left);
+
+        return sprintf(
+            'replace %s with "%s", and add "%s set %s = %s %%}" %s.%s',
+            $this->replaced($start, $operator),
+            $name,
+            $open,
+            $name,
+            $value,
+            $where,
+            $condition === null ? '' : sprintf(' The "%s" condition keeps the query from running when it did not before.', $condition),
+        );
+    }
+
+    /**
+     * `{% set x = query ?: fallback %}`: set the query result first, then
+     * apply the `?:` to it. With earlier `?:` before the query
+     * (`a ?: query ?: fallback`), the first `{% set %}` keeps those, and the
+     * query moves to their right, where it runs once.
+     */
+    private function splitElvisSet(int $floor, int $start, int $operator, int $tagEnd, string $setVariable): string
+    {
+        $t = $this->tokens;
+        $open = $this->quote($floor - 4, $floor - 3);
+        $close = $this->quote($tagEnd, $tagEnd + 1);
+        $after = $t->afterElvis($operator);
+
+        // `{% set image = image.one() ?: image %}`: the fallback reads the old
+        // value, so the query result needs a name of its own.
+        $readsOld = in_array($setVariable, $t->variables($after, $tagEnd), true);
+        $target = $readsOld ? $this->newName($this->variableName($start, $operator)) : $setVariable;
+
+        return sprintf(
+            'replace %s with "%s set %s = %s %s%s set %s = %s ?: %s %s".%s',
+            $this->replaced($floor - 4, $tagEnd + 1),
+            $open, $target, $this->quote($floor, $operator), $close,
+            $open, $setVariable, $target, $this->quote($after, $tagEnd), $close,
+            $readsOld ? sprintf(' The query result gets a name of its own because the code after ?: reads the old "%s".', $setVariable) : '',
+        );
+    }
+
+    /**
+     * `x.one() ?: null` or `x.all() ?: []`: the query returns that when
+     * nothing matches, and a truthy result otherwise (an element, a non-empty
+     * array), so the `?:` can go. Returns where the fallback ends, the query
+     * method and its empty result.
+     *
+     * @return array{int, string, string}|null
+     */
+    private function redundantElvis(int $start, int $operator, int $after): ?array
+    {
+        $t = $this->tokens;
+        $parts = $t->chain($start, $operator);
+
+        if ($parts === null) {
+            return null;
+        }
+
+        $last = $parts[count($parts) - 1][0];
+
+        if (! $t->isQueryCall($last)) {
+            return null;
+        }
+
+        $method = (string) $t->at($last + 1)->getValue();
+
+        if (in_array($method, ['one', 'nth'], true) && $t->is($after, Token::NAME_TYPE, ['null', 'none'])) {
+            [$end, $empty] = [$after + 1, 'null'];
+        } elseif (in_array($method, ['all', 'ids', 'column'], true) && $t->is($after, Token::PUNCTUATION_TYPE, '[') && $t->is($after + 1, Token::PUNCTUATION_TYPE, ']')) {
+            [$end, $empty] = [$after + 2, 'an empty array'];
+        } else {
+            return null;
+        }
+
+        // The fallback must be the whole right side.
+        if (! ($t->isTagEnd($end) || $t->isCloser($end) || $t->is($end, Token::PUNCTUATION_TYPE, [',', '?', ':']))) {
+            return null;
+        }
+
+        return [$end, $method, $empty];
+    }
+
+    /**
+     * The query code on the left of the operator, for the message.
+     */
+    private function label(int $start, int $operator): string
+    {
+        $label = $this->tokens->oneLine($start, $operator) ?? $this->tokens->rebuild($start, $operator);
+
+        // PHPStan cannot print a message that is not valid UTF-8, such as a Latin-1 template.
+        if (preg_match('//u', $label) !== 1) {
+            $label = (string) preg_replace('/[\x80-\xff]+/', '?', $label);
+        }
+
+        return $label;
     }
 
     private function fix(int $start, int $operator, int $end): string
@@ -477,7 +681,7 @@ final class TwigNullCoalesceFix
         }
 
         if (! in_array($name, self::KNOWN_TAGS, true)) {
-            throw $this->byHand(sprintf('the rule does not know the syntax of the "{%% %s %%}" tag it is in, so it cannot tell under which conditions this expression runs. Set the query result in a variable before the tag, under the same conditions, and use that variable with ??.', $name));
+            throw $this->byHand(sprintf('the rule does not know the syntax of the "{%% %s %%}" tag it is in, so it cannot tell under which conditions this expression runs. Set the query result in a variable before the tag, under the same conditions, and use that variable with %s.', $name, $this->operator));
         }
 
         return [sprintf('right before the "{%% %s %%}" tag that contains it, which starts on line %d', $name, $line), [], $open];
@@ -564,7 +768,7 @@ final class TwigNullCoalesceFix
             }
 
             if ($t->is($i, Token::ARROW_TYPE)) {
-                throw $this->byHand('it is inside an arrow function (=>), and a {% set %} cannot go inside one. Rewrite the expression without the arrow function, for example as a {% for %} loop that sets the query result to a variable once per item and uses that variable with ??.');
+                throw $this->byHand(sprintf('it is inside an arrow function (=>), and a {%% set %%} cannot go inside one. Rewrite the expression without the arrow function, for example as a {%% for %%} loop that sets the query result to a variable once per item and uses that variable with %s.', $this->operator));
             }
 
             // Another argument or hash entry: on to the enclosing group.
