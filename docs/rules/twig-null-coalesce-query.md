@@ -58,11 +58,10 @@ If you are an agent that got this error, for example from a pre-commit check:
      when that variable can be `null` or undefined there, use the guarded
      form the message gives (`x ? x.field.one() : null`). `entry` on an entry
      page and a block inside its own block template are always set.
-   - When the message says the expression sits in a condition (`? :`, `and`,
-     `or`), do not add the `{% set %}` unconditionally before the tag: that
-     runs the query when it did not run before, and can fail for elements
-     without that field. Split the tag into `{% if %}` and `{% else %}`
-     instead, and set the variable inside the branch.
+   - When the expression only runs under a condition in its tag (`? :`,
+     `and`, `or`, `?:`), the fix guards the new `{% set %}` with that
+     condition (`{% set image = cond ? query : null %}`), so the query still
+     only runs when it did before. Keep that guard.
    - Do not overwrite a variable that is read again later in the template
      with a different meaning.
 5. Repeat until no `craftcms.twigNullCoalesceQuery` errors remain. Do not add

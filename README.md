@@ -59,11 +59,7 @@ identifier `craftcms.twigNullCoalesceQuery`, and every message ends with the
 exact rewrite for that line and a link to the instructions for coding agents:
 
 ```text
-templates/_blocks/contact.twig:18:Element query "block.mobileImage.one()" runs
-twice, because Twig evaluates the left side of ?? again for its value. Fix:
-replace "{% set mobilePhoto = block.mobileImage.one() ?? backgroundPhoto %}"
-with "{% set mobilePhoto = block.mobileImage.one() %}{% set mobilePhoto =
-mobilePhoto ?? backgroundPhoto %}". Instructions: https://github.com/jensderond/phpstan-craftcms/blob/master/docs/rules/twig-null-coalesce-query.md
+templates/_blocks/logo-slider.twig:30:Element query "item.partner.one().image.one()" runs twice: Twig evaluates the left side of ?? twice. Fix: add "{% set partner = item.type.handle == 'partner' ? item.partner.one() : null %}" right before the "{% set %}" tag that starts on line 30, and replace "item.partner.one().image.one() ?? null" with "partner ? partner.image.one() : null". The ?? also covers item.partner.one() returning null, so keep that check. The "item.type.handle == 'partner' ?" guard keeps the query from running when it did not before. Instructions: https://github.com/jensderond/phpstan-craftcms/blob/master/docs/rules/twig-null-coalesce-query.md
 ```
 
 See [docs/rules/twig-null-coalesce-query.md](docs/rules/twig-null-coalesce-query.md)

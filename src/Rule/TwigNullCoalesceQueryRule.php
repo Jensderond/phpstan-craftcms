@@ -115,7 +115,7 @@ final class TwigNullCoalesceQueryRule implements Rule
             $right = $this->source(array_slice($tokens, $index + 1, $end - $index - 1));
 
             $builder = RuleErrorBuilder::message(sprintf(
-                'Element query "%s" runs twice, because Twig evaluates the left side of ?? again for its value. Fix: %s Instructions: %s',
+                'Element query "%s" runs twice: Twig evaluates the left side of ?? twice. Fix: %s Instructions: %s',
                 $left,
                 $this->suggestFix($tokens, $start, $index, $end, $method, $left, $right),
                 self::DOCS_URL,
@@ -151,10 +151,12 @@ final class TwigNullCoalesceQueryRule implements Rule
         $close = preg_match('/[-~]?%\}$/', $original, $m) === 1 ? $m[0] : '%}';
 
         $before = $this->describeTagStart($tokens, $start);
-        $conditional = $this->isInCondition($tokens, $start)
-            ? ' It sits in a condition in that tag, so add the {% set %} only where that condition holds, for example by splitting the tag into {% if %} and {% else %}, so the query does not run when it did not before.'
-            : '';
-        $root = $this->rootVariable($tokens, $start);
+        // In `cond ? (x.one() ?? y) : z` the query only runs when cond holds;
+        // the {% set %} before the tag has to keep that.
+        $condition = $this->findCondition($tokens, $start);
+        $guard = fn (string $query): string => $condition === null ? $query : sprintf('%s ? %s : null', $condition, $query);
+        $conditional = $condition === null ? '' : sprintf(' The "%s ?" guard keeps the query from running when it did not before.', $condition);
+        $root = $condition === null ? $this->rootVariable($tokens, $start) : null;
 
         // `item.partner.one().image.one() ?? null`: the ?? also guards against
         // the first query finding nothing, so that check has to stay.
@@ -169,7 +171,7 @@ final class TwigNullCoalesceQueryRule implements Rule
             if ($redundant) {
                 return sprintf(
                     'add "{%% set %s = %s %%}" %s, and replace "%s" with "%s". The ?? also covers %s returning null, so keep that check.%s',
-                    $first, $firstQuery, $before, $expression, $guarded, $firstQuery, $conditional,
+                    $first, $guard($firstQuery), $before, $expression, $guarded, $firstQuery, $conditional,
                 );
             }
 
@@ -177,7 +179,7 @@ final class TwigNullCoalesceQueryRule implements Rule
 
             return sprintf(
                 'add "{%% set %s = %s %%}{%% set %s = %s %%}" %s, and replace "%s" with "%s ?? %s". The ?? also covers %s returning null, so keep that check.%s',
-                $first, $firstQuery, $second, $guarded, $before, $expression, $second, $right, $firstQuery, $conditional,
+                $first, $guard($firstQuery), $second, $guarded, $before, $expression, $second, $right, $firstQuery, $conditional,
             );
         }
 
@@ -208,7 +210,7 @@ final class TwigNullCoalesceQueryRule implements Rule
 
         return sprintf(
             'add "{%% set %1$s = %2$s %%}" %6$s, and replace "%3$s" with "%1$s%4$s ?? %5$s".%7$s%8$s',
-            $variable, $query, $expression, $rest, $right, $before,
+            $variable, $guard($query), $expression, $rest, $right, $before,
             $root !== null ? sprintf(' If "%s" can be null or undefined there, set "%s = %s ? %s : null" instead.', $root, $variable, $root, $query) : '',
             $conditional,
         );
@@ -239,24 +241,154 @@ final class TwigNullCoalesceQueryRule implements Rule
     }
 
     /**
-     * Whether the expression is in a branch of `? :`, `and` or `or` in its tag,
-     * so it only runs some of the time.
+     * The condition under which the expression runs, when it is in a branch of
+     * `? :`, `and`, `or` or `?:` in its tag: `cond` for the `?` branch and the
+     * right of `and`, `not (cond)` for the `:` branch and the right of `or`.
      *
      * @param  list<Token>  $tokens
      */
-    private function isInCondition(array $tokens, int $start): bool
+    private function findCondition(array $tokens, int $start): ?string
     {
+        $depth = 0;
+        $elseBranch = false;
+
         for ($i = $start - 1; $i >= 0; $i--) {
-            if ($tokens[$i]->test(Token::VAR_START_TYPE) || $tokens[$i]->test(Token::BLOCK_START_TYPE)) {
-                return false;
+            $token = $tokens[$i];
+
+            if ($token->test(Token::VAR_START_TYPE) || $token->test(Token::BLOCK_START_TYPE) || $token->test(Token::OPERATOR_TYPE, '=')) {
+                return null;
             }
 
-            if ($tokens[$i]->test(Token::PUNCTUATION_TYPE, '?') || $tokens[$i]->test(Token::OPERATOR_TYPE, ['and', 'or', '?:'])) {
-                return true;
+            if ($token->test(Token::PUNCTUATION_TYPE, [')', ']', '}'])) {
+                $depth++;
+
+                continue;
+            }
+
+            if ($token->test(Token::PUNCTUATION_TYPE, ['(', '[', '{'])) {
+                // Leaving a group: the condition can be outside it.
+                $depth = max(0, $depth - 1);
+                $elseBranch = false;
+
+                continue;
+            }
+
+            if ($depth > 0) {
+                continue;
+            }
+
+            // Another argument or hash entry: skip to the start of the enclosing group.
+            if ($token->test(Token::PUNCTUATION_TYPE, ',') || $this->isHashColon($tokens, $i)) {
+                $i = $this->findEnclosingOpener($tokens, $i);
+
+                if ($i === null) {
+                    return null;
+                }
+
+                $elseBranch = false;
+
+                continue;
+            }
+
+            if ($token->test(Token::PUNCTUATION_TYPE, ':')) {
+                $elseBranch = true;
+
+                continue;
+            }
+
+            $negate = match (true) {
+                $token->test(Token::PUNCTUATION_TYPE, '?') => $elseBranch,
+                $token->test(Token::OPERATOR_TYPE, 'and') => false,
+                $token->test(Token::OPERATOR_TYPE, ['or', '?:']) => true,
+                default => null,
+            };
+
+            if ($negate === null) {
+                continue;
+            }
+
+            $condition = $this->source(array_slice($tokens, $this->findConditionStart($tokens, $i), $i - $this->findConditionStart($tokens, $i)));
+
+            if (! $negate) {
+                return $condition;
+            }
+
+            return preg_match('/^[\w.]+$/', $condition) === 1 ? 'not '.$condition : sprintf('not (%s)', $condition);
+        }
+
+        return null;
+    }
+
+    /**
+     * Where the condition before `?`, `and`, `or` or `?:` at $end starts.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function findConditionStart(array $tokens, int $end): int
+    {
+        $depth = 0;
+
+        for ($i = $end - 1; $i >= 0; $i--) {
+            $token = $tokens[$i];
+
+            if ($token->test(Token::PUNCTUATION_TYPE, [')', ']', '}'])) {
+                $depth++;
+            } elseif ($token->test(Token::PUNCTUATION_TYPE, ['(', '[', '{'])) {
+                if ($depth === 0) {
+                    return $i + 1;
+                }
+                $depth--;
+            } elseif ($depth === 0 && (
+                $token->test(Token::VAR_START_TYPE)
+                || $token->test(Token::PUNCTUATION_TYPE, [',', '?', ':'])
+                || $token->test(Token::OPERATOR_TYPE, ['=', 'and', 'or', '?:'])
+            )) {
+                return $i + 1;
+            } elseif ($token->test(Token::BLOCK_START_TYPE)) {
+                // Skip the tag name, such as `if`.
+                return $i + 2;
             }
         }
 
-        return false;
+        return 0;
+    }
+
+    /**
+     * Whether the `:` at $i separates a hash key from its value.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function isHashColon(array $tokens, int $i): bool
+    {
+        return $tokens[$i]->test(Token::PUNCTUATION_TYPE, ':')
+            && $i >= 2
+            && ($tokens[$i - 1]->test(Token::NAME_TYPE) || $tokens[$i - 1]->test(Token::STRING_TYPE) || $tokens[$i - 1]->test(Token::NUMBER_TYPE))
+            && $tokens[$i - 2]->test(Token::PUNCTUATION_TYPE, ['{', ',']);
+    }
+
+    /**
+     * The index of the bracket that opens the group $i is in.
+     *
+     * @param  list<Token>  $tokens
+     */
+    private function findEnclosingOpener(array $tokens, int $i): ?int
+    {
+        $depth = 0;
+
+        for ($j = $i - 1; $j >= 0; $j--) {
+            if ($tokens[$j]->test(Token::PUNCTUATION_TYPE, [')', ']', '}'])) {
+                $depth++;
+            } elseif ($tokens[$j]->test(Token::PUNCTUATION_TYPE, ['(', '[', '{'])) {
+                if ($depth === 0) {
+                    return $j + 1;
+                }
+                $depth--;
+            } elseif ($tokens[$j]->test(Token::VAR_START_TYPE) || $tokens[$j]->test(Token::BLOCK_START_TYPE)) {
+                return null;
+            }
+        }
+
+        return null;
     }
 
     /**
