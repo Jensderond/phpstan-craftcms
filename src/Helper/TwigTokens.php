@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Jensderond\PhpstanCraftcms\Helper;
 
+use LogicException;
 use Twig\Lexer;
 use Twig\Token;
 
@@ -26,6 +27,12 @@ final class TwigTokens
     private const QUERY_CALLS = ['nth', 'count', 'exists', 'column', 'scalar', 'sum', 'average', 'min', 'max'];
 
     /**
+     * Operators that Twig 3.21 and later lex as operator tokens, and earlier
+     * versions as punctuation. They are punctuation here on every version.
+     */
+    private const PUNCTUATION_OPERATORS = ['.', '?.', '(', '[', '|', '?'];
+
+    /**
      * Start and end offset of each token in the source, for the tokens that could be found.
      *
      * @var array<int, array{int, int}>
@@ -33,13 +40,64 @@ final class TwigTokens
     private array $offsets = [];
 
     /**
+     * @var list<Token>
+     */
+    public readonly array $tokens;
+
+    /**
+     * The type of each token. Token::getType() is deprecated since Twig 3.19.
+     *
+     * @var list<int>
+     */
+    private array $types = [];
+
+    /**
+     * Token types by their short name, such as `NAME_TYPE`.
+     *
+     * @var array<string, int>|null
+     */
+    private static ?array $typesByName = null;
+
+    /**
      * @param  list<Token>  $tokens
      */
     public function __construct(
         public readonly string $source,
-        public readonly array $tokens,
+        array $tokens,
     ) {
+        $normalized = [];
+
+        foreach ($tokens as $token) {
+            $type = self::typeOf($token);
+
+            if ($type === Token::OPERATOR_TYPE && in_array($token->getValue(), self::PUNCTUATION_OPERATORS, true)) {
+                $type = Token::PUNCTUATION_TYPE;
+                $token = new Token($type, $token->getValue(), $token->getLine());
+            }
+
+            $normalized[] = $token;
+            $this->types[] = $type;
+        }
+
+        $this->tokens = $normalized;
         $this->locate();
+    }
+
+    /**
+     * The type of $token, without Token::getType(), which is deprecated since
+     * Twig 3.19: from its string form, such as `NAME_TYPE(entry)`.
+     */
+    private static function typeOf(Token $token): int
+    {
+        if (self::$typesByName === null) {
+            self::$typesByName = [];
+
+            for ($type = Token::EOF_TYPE; $type <= Token::SPREAD_TYPE; $type++) {
+                self::$typesByName[Token::typeToString($type, true)] = $type;
+            }
+        }
+
+        return self::$typesByName[strstr((string) $token, '(', true)] ?? throw new LogicException('Unknown Twig token: '.$token);
     }
 
     public function at(int $i): Token
@@ -57,7 +115,34 @@ final class TwigTokens
      */
     public function is(int $i, int $type, string|array|null $values = null): bool
     {
-        return $this->has($i) && $this->tokens[$i]->test($type, $values);
+        if (! $this->has($i)) {
+            return false;
+        }
+
+        $value = $this->tokens[$i]->getValue();
+
+        // Twig 3.21 and later lex `=>` as an operator.
+        if ($type === Token::ARROW_TYPE && $this->types[$i] === Token::OPERATOR_TYPE && $value === '=>') {
+            return true;
+        }
+
+        return $this->types[$i] === $type && ($values === null || in_array($value, (array) $values, true));
+    }
+
+    /**
+     * Whether $i is `.` or the null-safe `?.` of Twig 3.21 and later.
+     */
+    public function isDot(int $i): bool
+    {
+        return $this->is($i, Token::PUNCTUATION_TYPE, ['.', '?.']);
+    }
+
+    /**
+     * Where token $i starts in the source, or null when it cannot be found.
+     */
+    public function offset(int $i): ?int
+    {
+        return $this->offsets[$i][0] ?? null;
     }
 
     public function isOpener(int $i): bool
@@ -85,7 +170,7 @@ final class TwigTokens
      */
     public function isQueryCall(int $i): bool
     {
-        if (! $this->is($i, Token::PUNCTUATION_TYPE, '.')) {
+        if (! $this->isDot($i)) {
             return false;
         }
 
@@ -215,13 +300,29 @@ final class TwigTokens
     }
 
     /**
-     * Whether the `:` at $i separates a hash key from its value.
+     * Whether the `:` at $i separates a hash key from its value (`{key: …}`,
+     * `{(expr): …}`), or a named argument from its value (`f(name: …)`).
      */
     public function isHashColon(int $i): bool
     {
-        return $this->is($i, Token::PUNCTUATION_TYPE, ':')
-            && ($this->is($i - 1, Token::NAME_TYPE) || $this->is($i - 1, Token::STRING_TYPE) || $this->is($i - 1, Token::NUMBER_TYPE))
-            && $this->is($i - 2, Token::PUNCTUATION_TYPE, ['{', ',']);
+        if (! $this->is($i, Token::PUNCTUATION_TYPE, ':')) {
+            return false;
+        }
+
+        if ($this->is($i - 1, Token::NAME_TYPE) || $this->is($i - 1, Token::STRING_TYPE) || $this->is($i - 1, Token::NUMBER_TYPE)) {
+            $before = $i - 2;
+        } elseif ($this->is($i - 1, Token::PUNCTUATION_TYPE, ')')) {
+            $before = ($this->groupStart($i - 1) ?? 0) - 1;
+        } else {
+            return false;
+        }
+
+        if ($this->is($before, Token::PUNCTUATION_TYPE, ['{', ','])) {
+            return true;
+        }
+
+        // A named argument: right after the `(` of a call
+        return $this->is($i - 1, Token::NAME_TYPE) && $this->is($before, Token::PUNCTUATION_TYPE, '(') && $this->is($before - 1, Token::NAME_TYPE);
     }
 
     /**
@@ -230,7 +331,7 @@ final class TwigTokens
     public function isVariable(int $i): bool
     {
         return $this->is($i, Token::NAME_TYPE)
-            && ! $this->is($i - 1, Token::PUNCTUATION_TYPE, ['.', '|'])
+            && ! $this->is($i - 1, Token::PUNCTUATION_TYPE, ['.', '?.', '|'])
             && ! $this->is($i - 1, Token::OPERATOR_TYPE, ['is', 'is not'])
             && ! $this->is($i - 1, Token::BLOCK_START_TYPE)
             && ! $this->is($i + 1, Token::PUNCTUATION_TYPE, '(')
@@ -292,7 +393,7 @@ final class TwigTokens
                 $start = $i;
                 $i--;
 
-                if ($this->is($i, Token::PUNCTUATION_TYPE, ['.', '|'])) {
+                if ($this->is($i, Token::PUNCTUATION_TYPE, ['.', '?.', '|'])) {
                     $start = $i;
                     $i--;
 
@@ -383,7 +484,7 @@ final class TwigTokens
                 return $parts;
             }
 
-            if ($this->is($i, Token::PUNCTUATION_TYPE, ['.', '|']) && ($this->is($i + 1, Token::NAME_TYPE) || $this->is($i + 1, Token::NUMBER_TYPE))) {
+            if ($this->is($i, Token::PUNCTUATION_TYPE, ['.', '?.', '|']) && ($this->is($i + 1, Token::NAME_TYPE) || $this->is($i + 1, Token::NUMBER_TYPE))) {
                 $end = $this->is($i + 2, Token::PUNCTUATION_TYPE, '(') ? $this->groupEnd($i + 2) : $i + 2;
             } elseif ($this->is($i, Token::PUNCTUATION_TYPE, '[')) {
                 $end = $this->groupEnd($i);
@@ -468,9 +569,9 @@ final class TwigTokens
             $value = (string) $token->getValue();
 
             $code .= match (true) {
-                $token->test(Token::STRING_TYPE) => "'".addcslashes($value, "'\\\n\r\t")."'",
-                $token->test(Token::OPERATOR_TYPE), $token->test(Token::ARROW_TYPE) => ' '.$value.' ',
-                $token->test(Token::PUNCTUATION_TYPE, [',', ':']) => $value.' ',
+                $this->is($i, Token::STRING_TYPE) => "'".addcslashes($value, "'\\\n\r\t")."'",
+                $this->is($i, Token::OPERATOR_TYPE), $this->is($i, Token::ARROW_TYPE) => ' '.$value.' ',
+                $this->is($i, Token::PUNCTUATION_TYPE, [',', ':']) => $value.' ',
                 default => $value,
             };
         }
@@ -492,7 +593,7 @@ final class TwigTokens
         $stringStart = null;
 
         foreach ($this->tokens as $i => $token) {
-            $type = $token->getType();
+            $type = $this->types[$i];
 
             if ($type === Token::EOF_TYPE) {
                 return;

@@ -12,21 +12,20 @@ use Twig\Token;
  * that, applied literally, runs the query once, only when it ran before, and
  * renders the same output, also with strict_variables. Says that the code must
  * be rewritten by hand when no such rewrite can be given.
+ *
+ * `??` checks the whole attribute chain on its left: an undefined variable, a
+ * null attribute or a missing key before the query gives the fallback instead
+ * of an error with strict_variables. The fix keeps that with a
+ * `(receiver ?? null) ? receiver.one() : null` check, where the receiver is the
+ * chain before the query; `??` on a chain without a query is cheap.
  */
 final class TwigNullCoalesceFix
 {
     /**
-     * Names that a new variable must not take: Craft's and Twig's global and
-     * route variables, which includes and parent templates read even when this
-     * template does not, and words with a meaning of their own.
+     * New variables start with this, so that includes, embedded and parent
+     * templates, which see the same context, are unlikely to read them.
      */
-    private const RESERVED_NAMES = [
-        'entry', 'category', 'tag', 'asset', 'product', 'variant', 'user', 'element', 'object', 'block',
-        'craft', 'currentSite', 'currentUser', 'primarySite', 'devMode', 'loginUrl', 'logoutUrl',
-        'setPasswordUrl', 'now', 'siteName', 'siteUrl', 'systemName', 'view', 'seomatic', 'sprig',
-        'loop', '_self', '_context', '_charset', '_key', '_parent', '_seq',
-        'true', 'false', 'null', 'none', 'and', 'or', 'not', 'in', 'is', 'matches', 'with', 'only', 'as',
-    ];
+    private const NAME_PREFIX = 'queried';
 
     /**
      * Tags that a `{% set %}` cannot go right before.
@@ -39,6 +38,14 @@ final class TwigNullCoalesceFix
     private bool $collapsed = false;
 
     /**
+     * Whether the current fix has a `(receiver ?? null) ?` check.
+     */
+    private bool $checked = false;
+
+    /**
+     * Variable names used in the template or given to an earlier fix, so that
+     * the fixes from one run never pick the same name.
+     *
      * @var array<string, true>|null
      */
     private ?array $usedNames = null;
@@ -63,6 +70,7 @@ final class TwigNullCoalesceFix
         }
 
         $this->collapsed = false;
+        $this->checked = false;
         $end = $t->rightOperandEnd($operator + 1);
         $label = $t->oneLine($start, $operator) ?? $t->rebuild($start, $operator);
 
@@ -82,164 +90,237 @@ final class TwigNullCoalesceFix
     private function fix(int $start, int $operator, int $end): string
     {
         $t = $this->tokens;
-        $parts = $t->chain($start, $operator);
-
-        // Split after the last part that runs a query, such as `.one()` in
-        // `entry.image.one().url`: what follows runs no query and stays on the
-        // left of ??. Earlier one()/nth() calls can return null, and the ??
-        // also guards against that, so they get a variable of their own.
-        $splits = [];
-        $queryEnd = $operator;
-        $method = null;
-
-        if ($parts !== null) {
-            $last = null;
-
-            foreach ($parts as $k => [$from, $to]) {
-                if ($t->containsQuery($from, $to)) {
-                    $last = $k;
-                }
-            }
-
-            if ($last !== null) {
-                $queryEnd = $parts[$last][1];
-
-                foreach (array_slice($parts, 0, $last) as [$from]) {
-                    if ($t->isQueryCall($from) && $t->is($from + 1, Token::NAME_TYPE, ['one', 'nth'])) {
-                        $splits[] = $this->partEnd($parts, $from);
-                    }
-                }
-
-                if ($queryEnd === $operator && $t->isQueryCall($parts[$last][0])) {
-                    $method = (string) $t->at($parts[$last][0] + 1)->getValue();
-                }
-            }
-        }
-
-        $splits[] = $queryEnd;
-        $redundant = $method !== null && $this->isEmptyResult($method, $operator + 1, $end);
-        $setVariable = $this->setVariable($start, $end);
-
-        if ($redundant && count($splits) === 1) {
-            return $this->dropFallback($start, $operator, $end, $method, $setVariable);
-        }
-
-        if ($setVariable !== null && count($splits) === 1 && $queryEnd === $operator) {
-            return $this->splitSet($start, $operator, $end, $setVariable);
-        }
-
-        return $this->hoist($start, $operator, $end, $splits, $redundant);
-    }
-
-    /**
-     * `x.one() ?? null`: one() already returns null.
-     */
-    private function dropFallback(int $start, int $operator, int $end, string $method, ?string $setVariable): string
-    {
-        $left = $this->quote($start, $operator);
+        $parts = $t->chain($start, $operator) ?? throw $this->byHand('the rule cannot split the expression on the left of ?? into its parts.');
+        $segments = $this->segments($parts, $start);
+        $last = $segments[count($segments) - 1];
         $right = $this->quote($operator + 1, $end);
-        $root = $this->rootVariable($start);
+        $setVariable = $this->setVariable($start, $end);
+        $method = $last['call'] === null ? null : (string) $t->at($last['call'] + 1)->getValue();
 
-        if ($setVariable !== null) {
-            $original = $this->quote($start - 4, $end + 1);
-            $replacement = sprintf('%s set %s = %s %s', $this->quote($start - 4, $start - 3), $setVariable, $left, $this->quote($end, $end + 1));
-        } else {
-            $original = $this->quote($start, $end);
-            $replacement = $left;
+        // `?? null` after one(), or `?? []` after all(), is what the query
+        // returns anyway when nothing matches: the last query stays in place,
+        // behind the check that replaces the ??.
+        $inline = $method !== null && $last['end'] === $operator && $this->isEmptyResult($method, $operator + 1, $end);
+        $hoisted = $inline ? array_slice($segments, 0, -1) : $segments;
+        $empty = $inline ? sprintf(' %s() already returns %s when nothing matches.', $method, in_array($method, ['one', 'nth'], true) ? 'null' : 'an empty array') : '';
+
+        if ($hoisted === []) {
+            $value = $this->segmentValue($last, '', [], $right);
+
+            if ($setVariable !== null) {
+                return sprintf(
+                    'replace %s with "%s set %s = %s %s".%s%s',
+                    $this->replaced($start - 4, $end + 1),
+                    $this->quote($start - 4, $start - 3), $setVariable, $value, $this->quote($end, $end + 1),
+                    $empty,
+                    $this->checkNote(),
+                );
+            }
+
+            return sprintf(
+                'replace %s with "%s".%s%s',
+                $this->replaced($start, $end),
+                $this->checked ? '('.$value.')' : $value,
+                $empty,
+                $this->checkNote(),
+            );
         }
+
+        if ($setVariable !== null && ! $inline && count($hoisted) === 1) {
+            return $this->splitSet($start, $operator, $end, $setVariable, $hoisted[0], $right);
+        }
+
+        $tagStart = $t->tagStart($start);
+        [$where, $conditions, $open] = $this->insertion($tagStart);
+        $conditions = [...$conditions, ...$this->conditions($start, $tagStart)];
+        $names = [];
+        $sets = '';
+
+        foreach ($hoisted as $k => $segment) {
+            $names[$k] = $this->newName($this->variableName($start, $segment['end']));
+            $value = $this->segmentValue($segment, $k === 0 ? '' : $names[$k - 1], $k === 0 ? $conditions : [], 'null');
+            $sets .= sprintf('%s set %s = %s %%}', $open, $names[$k], $value);
+        }
+
+        $variable = $names[count($names) - 1];
+        $replacement = $inline
+            ? '('.$this->segmentValue($last, $variable, [], $right).')'
+            : $variable.$this->quote($last['end'], $operator).' ?? '.$right;
+        $condition = $this->joinConditions($conditions);
 
         return sprintf(
-            'replace "%s" with "%s"; %s() already returns %s.%s',
-            $original,
+            'replace %s with "%s", and add "%s" %s.%s%s%s',
+            $this->replaced($start, $end),
             $replacement,
-            $method,
-            in_array($method, ['one', 'nth'], true) ? 'null when nothing matches' : 'an empty array',
-            $root === null ? '' : sprintf(
-                ' If "%1$s" can be null or undefined here, the ?? also guards that: then use "(%1$s ?? null) ? %2$s : %3$s" in place of "%2$s".',
-                $root, $left, $right,
-            ),
+            $sets,
+            $where,
+            $empty,
+            $this->checkNote(),
+            $condition === null ? '' : sprintf(' The "%s" condition keeps the query from running when it did not before.', $condition),
         );
     }
 
     /**
-     * `{% set x = query ?? fallback %}`: set the query first, then the fallback.
+     * `{% set x = query ?? fallback %}`: set the query result first, then the fallback.
+     *
+     * @param  array{from: int, call: int|null, end: int, check: bool}  $segment
      */
-    private function splitSet(int $start, int $operator, int $end, string $setVariable): string
+    private function splitSet(int $start, int $operator, int $end, string $setVariable, array $segment, string $right): string
     {
         $t = $this->tokens;
-        $left = $this->quote($start, $operator);
-        $right = $this->quote($operator + 1, $end);
         $open = $this->quote($start - 4, $start - 3);
         $close = $this->quote($end, $end + 1);
-        $root = $this->rootVariable($start);
 
         // `{% set entry = entry.parent.one() ?? entry %}`: the right side reads the
         // old value, so the query result needs a name of its own.
         $readsOld = in_array($setVariable, $t->variables($operator + 1, $end), true);
-        $target = $readsOld ? $this->newName($this->variableName($start, $operator)) : $setVariable;
+        $target = $readsOld ? $this->newName($this->variableName($start, $segment['end'])) : $setVariable;
 
         return sprintf(
-            'replace "%s" with "%s set %s = %s %s%s set %s = %s ?? %s %s".%s%s',
-            $this->quote($start - 4, $end + 1),
-            $open, $target, $left, $close,
-            $open, $setVariable, $target, $right, $close,
+            'replace %s with "%s set %s = %s %s%s set %s = %s%s ?? %s %s".%s%s',
+            $this->replaced($start - 4, $end + 1),
+            $open, $target, $this->segmentValue($segment, '', [], 'null'), $close,
+            $open, $setVariable, $target, $this->quote($segment['end'], $operator), $right, $close,
             $readsOld ? sprintf(' The query result gets a name of its own because the right side of ?? reads the old "%s".', $setVariable) : '',
-            $root === null ? '' : sprintf(
-                ' If "%1$s" can be null or undefined here, set "%2$s = (%1$s ?? null) ? %3$s : null" in the first tag instead.',
-                $root, $target, $left,
-            ),
+            $this->checkNote(),
         );
     }
 
     /**
-     * Set the query result in a `{% set %}` before the tag and use that variable with ??.
+     * Splits the left side of `??` into the parts that each get a variable:
+     * one per query call such as `.one()` (an earlier one() can return null,
+     * and the ?? guards against that too), and before those, the start of the
+     * expression up to its last filter, function call or group, which ?? does
+     * not guard.
      *
-     * @param  list<int>  $splits  Where each variable's part of the left side ends
+     * Each part has where it starts, its query call, where it ends, and
+     * whether it needs a `(receiver ?? null) ?` check.
+     *
+     * @param  list<array{int, int}>  $parts
+     * @return non-empty-list<array{from: int, call: int|null, end: int, check: bool}>
      */
-    private function hoist(int $start, int $operator, int $end, array $splits, bool $redundant): string
+    private function segments(array $parts, int $start): array
     {
         $t = $this->tokens;
-        $tagStart = $t->tagStart($start);
-        [$where, $conditions, $open] = $this->insertion($tagStart);
-        $guard = $this->joinConditions([...$conditions, ...$this->conditions($start, $tagStart)]);
-        $right = $this->quote($operator + 1, $end);
-        $names = [];
-        $sets = '';
 
-        // With `?? null` after the last one(), that one stays inline.
-        $count = $redundant ? count($splits) - 1 : count($splits);
+        // ?? guards the attributes, method calls and subscripts after the last
+        // filter, function call, group or literal; that one and what comes
+        // before it run unguarded, as they would without ??.
+        $unguarded = -1;
+        $last = 0;
 
-        for ($k = 0; $k < $count; $k++) {
-            $names[] = $this->newName($this->variableName($start, $splits[$k]), $names);
-
-            if ($k === 0) {
-                $query = $this->quote($start, $splits[0]);
-                $value = $guard === null ? $query : sprintf('%s ? %s : null', $guard, $query);
-            } else {
-                $value = sprintf('%1$s ? %1$s%2$s : null', $names[$k - 1], $this->quote($splits[$k - 1], $splits[$k]));
+        foreach ($parts as $k => [$from, $to]) {
+            if ($k === 0 ? ! $t->isVariable($from) : $t->is($from, Token::PUNCTUATION_TYPE, '|')) {
+                $unguarded = $k;
             }
 
-            $sets .= sprintf('%s set %s = %s %%}', $open, $names[$k], $value);
+            if ($t->containsQuery($from, $to)) {
+                $last = $k;
+            }
         }
 
-        $replacement = $redundant
-            ? sprintf('%1$s ? %1$s%2$s : %3$s', $names[$count - 1], $this->quote($splits[$count - 1], $operator), $right)
-            : sprintf('%s%s ?? %s', $names[$count - 1], $this->quote($splits[$count - 1], $operator), $right);
-        $root = $guard === null ? $this->rootVariable($start) : null;
+        // `craft.entries.section('news')` is never null: nothing to guard.
+        if ($t->is($start, Token::NAME_TYPE, 'craft') && $unguarded === -1) {
+            $unguarded = count($parts) - 1;
+        }
 
-        return sprintf(
-            'add "%s" %s, and replace "%s" with "%s".%s%s%s',
-            $sets,
-            $where,
-            $this->quote($start, $end),
-            $replacement,
-            count($splits) > 1 ? sprintf(' The ?? also covers %s returning null, so keep that check.', $this->quote($start, $splits[0])) : '',
-            $guard === null ? '' : sprintf(' The "%s ?" guard keeps the query from running when it did not before.', $guard),
-            $root === null ? '' : sprintf(
-                ' If "%1$s" can be null or undefined there, set "%2$s = (%1$s ?? null) ? %3$s : null" instead.',
-                $root, $names[0], $this->quote($start, $splits[0]),
-            ),
-        );
+        $segments = [];
+        $from = $start;
+
+        // The unguarded start gets a variable of its own: up to the query when
+        // that is in it, otherwise all of it, so that the checks after it do
+        // not run it again. It runs unguarded anyway, so that is the same.
+        $base = min($last, $unguarded);
+
+        if ($base >= 0) {
+            [$partStart, $partEnd] = $parts[$base];
+            $segments[] = ['from' => $start, 'call' => $t->isQueryCall($partStart) ? $partStart : null, 'end' => $partEnd, 'check' => false];
+            $from = $partEnd;
+        }
+
+        for ($k = $unguarded + 1; $k <= $last; $k++) {
+            [$partStart, $partEnd] = $parts[$k];
+
+            if ($t->isQueryCall($partStart)) {
+                $segments[] = ['from' => $from, 'call' => $partStart, 'end' => $partEnd, 'check' => true];
+                $from = $partEnd;
+            } elseif ($t->containsQuery($partStart, $partEnd)) {
+                $lookup = $this->quote($partStart, $partEnd);
+
+                throw $this->byHand(sprintf('the query is inside "%s", a lookup that the ?? also guards: with strict_variables (devMode), a missing key or attribute there gives the fallback instead of an error. Set the query result in a variable before the tag, use that variable in "%s", and keep the ?? on the lookup.', $lookup, $lookup));
+            }
+        }
+
+        if ($segments === []) {
+            throw $this->unclear();
+        }
+
+        return $segments;
+    }
+
+    /**
+     * The value for the variable of $segment: the query, behind the
+     * conditions and the `(receiver ?? null) ?` check it needs.
+     *
+     * @param  array{from: int, call: int|null, end: int, check: bool}  $segment
+     * @param  string  $prefix  The variable of the part before it
+     * @param  list<array{string, bool}>  $conditions
+     */
+    private function segmentValue(array $segment, string $prefix, array $conditions, string $else): string
+    {
+        $code = $prefix.$this->quote($segment['from'], $segment['end']);
+
+        if ($segment['check'] && $segment['call'] !== null) {
+            $conditions[] = [sprintf('(%s ?? null)', $prefix.$this->quote($segment['from'], $segment['call'])), false];
+            $this->checked = true;
+        }
+
+        $check = $this->joinConditions($conditions);
+
+        return $check === null ? $code : sprintf('%s ? %s : %s', $check, $code, $else);
+    }
+
+    private function checkNote(): string
+    {
+        return $this->checked
+            ? ' The "(… ?? null) ?" check keeps what ?? did when something before the query is null, undefined or missing: no query and no error, also with strict_variables (devMode).'
+            : '';
+    }
+
+    /**
+     * The code to replace, quoted, and which occurrence it is when the line has it more than once.
+     */
+    private function replaced(int $from, int $to): string
+    {
+        $t = $this->tokens;
+        $quoted = '"'.$this->quote($from, $to).'"';
+        $code = $t->code($from, $to);
+        $offset = $t->offset($from);
+
+        if ($code === null || $code === '' || $offset === null) {
+            return $quoted;
+        }
+
+        $lineStart = strrpos(substr($t->source, 0, $offset), "\n");
+        $lineStart = $lineStart === false ? 0 : $lineStart + 1;
+        $lineEnd = strpos($t->source, "\n", $offset + strlen($code));
+        $lines = substr($t->source, $lineStart, ($lineEnd === false ? strlen($t->source) : $lineEnd) - $lineStart);
+        $count = 0;
+        $nth = 0;
+
+        for ($p = strpos($lines, $code); $p !== false; $p = strpos($lines, $code, $p + 1)) {
+            $count++;
+
+            if ($lineStart + $p === $offset) {
+                $nth = $count;
+            }
+        }
+
+        if ($count < 2) {
+            return $quoted;
+        }
+
+        return sprintf('%s (occurrence %d of %d of that text on line %d, counting from the left)', $quoted, $nth, $count, $t->at($from)->getLine());
     }
 
     /**
@@ -258,7 +339,7 @@ final class TwigNullCoalesceFix
         $line = $t->at($tagStart)->getLine();
 
         if ($name === null) {
-            return [sprintf('right before the "{{ … }}" that starts on line %d', $line), [], $open];
+            return [sprintf('right before the "{{ … }}" tag that contains it, which starts on line %d', $line), [], $open];
         }
 
         if ($name === 'elseif') {
@@ -273,7 +354,7 @@ final class TwigNullCoalesceFix
             throw $this->byHand(sprintf('a {%% set %%} cannot go right before the "{%% %s %%}" tag it is in.', $name));
         }
 
-        return [sprintf('right before the "{%% %s %%}" tag that starts on line %d', $name, $line), [], $open];
+        return [sprintf('right before the "{%% %s %%}" tag that contains it, which starts on line %d', $name, $line), [], $open];
     }
 
     /**
@@ -298,6 +379,8 @@ final class TwigNullCoalesceFix
                 $condition = $this->quote($i + 2, $t->tagEnd($i));
 
                 if ($t->containsQuery($i + 2, $t->tagEnd($i))) {
+                    $this->fixFirst($i + 2, $t->tagEnd($i), $condition);
+
                     throw $this->byHand(sprintf('it only runs when the earlier condition "%s" is false, and that condition runs a query itself, so a {%% set %%} before the {%% if %%} guarded by it would run that query again.', $condition));
                 }
 
@@ -404,6 +487,8 @@ final class TwigNullCoalesceFix
         $condition = $this->quote($start, $at);
 
         if ($t->containsQuery($start, $at)) {
+            $this->fixFirst($start, $at, $condition);
+
             throw $this->byHand(sprintf('it only runs when "%s" is %s, and that condition runs a query itself, so a {%% set %%} guarded by it would run that query again.', $condition, $negate ? 'false' : 'true'));
         }
 
@@ -574,104 +659,60 @@ final class TwigNullCoalesceFix
     }
 
     /**
-     * The variable the expression starts from, such as `block` in
-     * `block.image.one()`, when it is one that can be null: not `craft`, and
-     * not a function call.
-     */
-    private function rootVariable(int $start): ?string
-    {
-        $t = $this->tokens;
-
-        if (! $t->is($start, Token::NAME_TYPE) || $t->is($start, Token::NAME_TYPE, ['craft', '_context', '_self']) || $t->is($start + 1, Token::PUNCTUATION_TYPE, '(')) {
-            return null;
-        }
-
-        return (string) $t->at($start)->getValue();
-    }
-
-    /**
-     * A variable name for the result of the left side up to $end: the last field
-     * in the chain, such as `image` for `block.image.eagerly().one()`.
+     * A variable name for the result of the left side up to $end: the prefix
+     * and the last field in the chain, such as `queriedImage` for
+     * `block.image.eagerly().one()`.
      */
     private function variableName(int $start, int $end): string
     {
         $t = $this->tokens;
-        $parts = $t->chain($start, $end);
-
-        // A group or function call, such as `(entry.things.all()|first)`, has no field to name it after.
-        if ($parts === null || ! $t->isVariable($start)) {
-            return 'result';
-        }
-
+        $parts = $t->chain($start, $end) ?? [];
         $craft = $t->is($start, Token::NAME_TYPE, 'craft');
-        $previous = $craft ? null : (string) $t->at($start)->getValue();
-        $name = null;
+        $name = 'result';
 
         foreach (array_slice($parts, 1) as $k => [$from, $to]) {
-            if (! $t->is($from, Token::PUNCTUATION_TYPE, '.') || $to !== $from + 2 || $t->isQueryCall($from) || ! $t->is($from + 1, Token::NAME_TYPE)) {
-                continue;
-            }
-
-            $field = (string) $t->at($from + 1)->getValue();
-
             // `craft.entries` is a service, not a field.
-            if ($craft && $k === 0) {
-                continue;
+            if ($t->isDot($from) && $to === $from + 2 && ! $t->isQueryCall($from) && $t->is($from + 1, Token::NAME_TYPE) && ! ($craft && $k === 0)) {
+                $name = (string) $t->at($from + 1)->getValue();
             }
-
-            if ($name !== null) {
-                $previous = $name;
-            }
-
-            $name = $field;
         }
 
-        if ($name === null) {
-            return 'result';
-        }
-
-        // `block.entry.one()` gets `blockEntry`, not the page's `entry`.
-        if (in_array($name, self::RESERVED_NAMES, true) && $previous !== null) {
-            return $previous.ucfirst($name);
-        }
-
-        return $name;
+        return self::NAME_PREFIX.ucfirst($name);
     }
 
     /**
      * The name, or the name with a number added, that no variable in the
-     * template uses yet and that is not reserved.
-     *
-     * @param  list<string>  $taken  Names already picked for the same fix
+     * template and no earlier fix for it uses yet.
      */
-    private function newName(string $name, array $taken = []): string
+    private function newName(string $name): string
     {
-        $this->usedNames ??= array_fill_keys([
-            ...$this->tokens->variables(0, count($this->tokens->tokens)),
-            ...self::RESERVED_NAMES,
-        ], true);
+        $this->usedNames ??= array_fill_keys($this->tokens->variables(0, count($this->tokens->tokens)), true);
 
         $candidate = $name;
 
-        for ($n = 2; isset($this->usedNames[$candidate]) || in_array($candidate, $taken, true); $n++) {
+        for ($n = 2; isset($this->usedNames[$candidate]); $n++) {
             $candidate = $name.$n;
         }
+
+        $this->usedNames[$candidate] = true;
 
         return $candidate;
     }
 
     /**
-     * @param  list<array{int, int}>  $parts
+     * When the condition between $from and $to has a query before `??` that
+     * is reported itself: says to fix that first, as the rewritten condition
+     * no longer runs a query.
      */
-    private function partEnd(array $parts, int $from): int
+    private function fixFirst(int $from, int $to, string $condition): void
     {
-        foreach ($parts as [$start, $end]) {
-            if ($start === $from) {
-                return $end;
+        $t = $this->tokens;
+
+        for ($i = $from; $i < $to; $i++) {
+            if ($t->is($i, Token::OPERATOR_TYPE, '??') && $t->containsQuery($t->leftOperandStart($i), $i)) {
+                throw new RuntimeException(sprintf('fix the error for the query in "%s" first, then run PHPStan again: this expression only runs depending on that condition, which runs a query itself, and the rewritten condition gets this one a fix of its own.', $condition));
             }
         }
-
-        return $from;
     }
 
     /**

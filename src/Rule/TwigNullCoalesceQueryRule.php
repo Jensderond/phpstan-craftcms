@@ -85,20 +85,29 @@ final class TwigNullCoalesceQueryRule implements Rule
 
         $tokens = new TwigTokens($contents, $this->tokenize($contents, $filePath));
         $fix = new TwigNullCoalesceFix($tokens);
-        $errors = [];
+        $found = [];
+        $perTag = [];
 
         foreach ($tokens->tokens as $index => $token) {
-            if (! $token->test(Token::OPERATOR_TYPE, '??')) {
+            if (! $tokens->is($index, Token::OPERATOR_TYPE, '??')) {
                 continue;
             }
 
             $described = $fix->describe($index);
 
-            if ($described === null) {
-                continue;
+            if ($described !== null) {
+                $tag = $tokens->tagStart($index);
+                $found[] = [$token->getLine(), $tag, ...$described];
+                $perTag[$tag] = ($perTag[$tag] ?? 0) + 1;
             }
+        }
 
-            [$query, $suggestion] = $described;
+        $errors = [];
+
+        foreach ($found as [$line, $tag, $query, $suggestion]) {
+            if ($perTag[$tag] > 1) {
+                $suggestion .= sprintf(' This tag has %d of these errors: apply one fix to it, then run PHPStan again for the next, as each fix changes the tag.', $perTag[$tag]);
+            }
 
             $errors[] = RuleErrorBuilder::message(sprintf(
                 'Element query "%s" runs more than once: Twig evaluates the left side of ?? for its checks and again for its value. Fix: %s Instructions: %s',
@@ -107,7 +116,7 @@ final class TwigNullCoalesceQueryRule implements Rule
                 self::DOCS_URL,
             ))
                 ->file($filePath)
-                ->line($token->getLine())
+                ->line($line)
                 ->identifier('craftcms.twigNullCoalesceQuery')
                 ->tip('Twig compiles "a ?? b" to "(a is defined and a is not null) ? a : b" unless a is a plain variable, so a query on the left runs for each check and again for the value. The fix in the message runs it once and keeps the output the same.')
                 ->build();
@@ -135,7 +144,7 @@ final class TwigNullCoalesceQueryRule implements Rule
             $token = $stream->getCurrent();
             $tokens[] = $token;
 
-            if ($token->getType() === Token::EOF_TYPE) {
+            if ($token->test(Token::EOF_TYPE)) {
                 return $tokens;
             }
 
